@@ -1,0 +1,124 @@
+<Window x:Class="CC60.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="CC60 Control Center" Height="700" Width="800" MinHeight="560" MinWidth="720"
+        WindowStartupLocation="CenterScreen">
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock Text="CC60 Control Center" FontSize="24" FontWeight="SemiBold"/>
+            <TextBlock Text="Keyboard lighting — Acer Aspire A715-79G / Clevo NP50RNA" Foreground="#666666" Margin="0,2,0,0"/>
+        </StackPanel>
+
+        <TabControl Grid.Row="1">
+            <TabItem Header="Lighting">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="14">
+                        <TextBlock Text="Keyboard light" FontSize="16" FontWeight="SemiBold"/>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                            <TextBlock Text="Effect" Width="110" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="EffectCombo" Width="220" SelectionChanged="LightingSelector_Changed"/>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <TextBlock Text="Colour" Width="110" VerticalAlignment="Center"/>
+                            <Border x:Name="ColorPreview" Width="44" Height="26" BorderBrush="#888888" BorderThickness="1" Margin="0,0,8,0"/>
+                            <TextBox x:Name="ColorBox" Width="110" TextChanged="ColorBox_TextChanged" LostFocus="ColorBox_LostFocus"/>
+                            <TextBlock Text="RRGGBB" Foreground="#666666" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <TextBlock Text="Brightness" Width="110" VerticalAlignment="Center"/>
+                            <Slider x:Name="BrightnessSlider" Width="280" Minimum="0" Maximum="255" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="Slider_ValueChanged"/>
+                            <TextBlock x:Name="BrightnessLabel" Width="40" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <TextBlock Text="Speed" Width="110" VerticalAlignment="Center"/>
+                            <Slider x:Name="SpeedSlider" Width="280" Minimum="1" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="Slider_ValueChanged"/>
+                            <TextBlock x:Name="SpeedLabel" Width="40" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                        </StackPanel>
+
+                        <StackPanel x:Name="FirmwarePanel" Orientation="Horizontal" Margin="0,10,0,0">
+                            <TextBlock Text="Built-in mode" Width="110" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="FirmwareCombo" Width="220" SelectionChanged="FirmwareCombo_SelectionChanged"/>
+                        </StackPanel>
+
+                        <StackPanel x:Name="SequencePanel" Margin="0,16,0,0">
+                            <TextBlock Text="Light macro" FontSize="16" FontWeight="SemiBold"/>
+                            <CheckBox x:Name="SmoothCheck" Content="Fade between steps" Click="SmoothCheck_Click" Margin="0,8,0,0"/>
+                            <ListBox x:Name="SequenceList" Height="100" Margin="0,8,0,0" SelectionChanged="SequenceList_SelectionChanged"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                <TextBlock Text="Colour" Width="55" VerticalAlignment="Center"/>
+                                <TextBox x:Name="StepColorBox" Width="90"/>
+                                <TextBlock Text="Duration ms" Margin="10,0,6,0" VerticalAlignment="Center"/>
+                                <TextBox x:Name="StepDurationBox" Width="70"/>
+                                <Button Content="Update" Click="UpdateStep_Click" Margin="6,0,0,0"/>
+                                <Button Content="Add" Click="AddStep_Click" Margin="6,0,0,0"/>
+                                <Button Content="Remove" Click="RemoveStep_Click" Margin="6,0,0,0"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <TextBlock x:Name="LightingStatusText" Foreground="#A33" TextWrapping="Wrap" Margin="0,12,0,0"/>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="Presets">
+                <StackPanel Margin="14">
+                    <TextBlock Text="Saved presets" FontSize="16" FontWeight="SemiBold"/>
+                    <ListBox x:Name="PresetList" Height="260" Margin="0,10,0,0"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <TextBlock Text="Name" Width="60" VerticalAlignment="Center"/>
+                        <TextBox x:Name="PresetNameBox" Width="220"/>
+                        <Button Content="Save current" Click="SavePreset_Click" Margin="8,0,0,0"/>
+                        <Button Content="Apply selected" Click="ApplyPreset_Click" Margin="8,0,0,0"/>
+                        <Button Content="Delete selected" Click="DeletePreset_Click" Margin="8,0,0,0"/>
+                    </StackPanel>
+                    <TextBlock x:Name="PresetStatusText" Foreground="#A33" TextWrapping="Wrap" Margin="0,12,0,0"/>
+                </StackPanel>
+            </TabItem>
+
+            <TabItem Header="Settings">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="14">
+                        <TextBlock Text="Controller" FontSize="16" FontWeight="SemiBold"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                            <TextBlock Text="InsydeDCHU.dll path" Width="160" VerticalAlignment="Center"/>
+                            <TextBox x:Name="DllPathBox" Width="430"/>
+                        </StackPanel>
+
+                        <TextBlock Text="Built-in firmware effects exposed by the keyboard" FontSize="16" FontWeight="SemiBold" Margin="0,16,0,0"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <CheckBox x:Name="BreatheCheck" Content="Breathe" Margin="0,0,18,0"/>
+                            <CheckBox x:Name="CycleCheck" Content="Cycle" Margin="0,0,18,0"/>
+                            <CheckBox x:Name="FlashCheck" Content="Flash / strobe" Margin="0,0,18,0"/>
+                        </StackPanel>
+
+                        <CheckBox x:Name="StartAtLoginCheck" Content="Start with Windows sign-in (minimized to tray)" Margin="0,14,0,0"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                            <TextBlock Text="Idle auto-off minutes (0 = never)" Width="220" VerticalAlignment="Center"/>
+                            <TextBox x:Name="IdleOffBox" Width="60"/>
+                        </StackPanel>
+
+                        <Button Content="Save settings" Click="SaveSettings_Click" Margin="0,14,0,0" HorizontalAlignment="Left"/>
+                        <TextBlock x:Name="SettingsStatusText" Foreground="#A33" TextWrapping="Wrap" Margin="0,10,0,0"/>
+
+                        <TextBlock Text="Diagnostics" FontSize="16" FontWeight="SemiBold" Margin="0,16,0,0"/>
+                        <Border BorderBrush="#CCCCCC" BorderThickness="1" Padding="10" Margin="0,8,0,0">
+                            <TextBlock x:Name="DiagnosticsText" TextWrapping="Wrap" FontFamily="Consolas"/>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <TextBlock x:Name="FooterStatusText" Grid.Row="2" Foreground="#666666" Margin="0,10,0,0" TextWrapping="Wrap"/>
+    </Grid>
+</Window>
