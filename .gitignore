@@ -9,3 +9,8 @@ __pycache__/
 *.ko
 *.o
 *.log
+windows/**/bin/
+windows/**/obj/
+.vs/
+*.user
+*.suo

@@ -27,7 +27,7 @@ install -d -m 0700 "${DESTDIR}/var/lib/cc60"
 
 install -m 0755 "$ROOT_DIR/cc60d" "${DESTDIR}/usr/local/bin/cc60d"
 install -m 0755 "$ROOT_DIR/cc60-gui" "${DESTDIR}/usr/local/bin/cc60-gui"
-install -m 0755 "$ROOT_DIR/cc60-linux/cc60" "${DESTDIR}/usr/local/bin/cc60"
+install -m 0755 "$ROOT_DIR/driver/cc60" "${DESTDIR}/usr/local/bin/cc60"
 install -m 0644 "$ROOT_DIR/io.github.cc60.ControlCenter.desktop" \
   "${DESTDIR}/usr/local/share/applications/io.github.cc60.ControlCenter.desktop"
 install -m 0644 "$ROOT_DIR/io.github.cc60.ControlCenter.svg" \
@@ -45,9 +45,9 @@ fi
 
 if [[ -n "$DESTDIR" ]]; then
   install -d -m 0755 "${DESTDIR}/usr/src/${MODULE}-${VERSION}"
-  install -m 0644 "$ROOT_DIR/cc60-linux/cc60.c" \
-    "$ROOT_DIR/cc60-linux/Makefile" "$ROOT_DIR/cc60-linux/dkms.conf" \
-    "$ROOT_DIR/cc60-linux/README.txt" \
+  install -m 0644 "$ROOT_DIR/driver/cc60.c" \
+    "$ROOT_DIR/driver/Makefile" "$ROOT_DIR/driver/dkms.conf" \
+    "$ROOT_DIR/driver/README.txt" \
     "${DESTDIR}/usr/src/${MODULE}-${VERSION}/"
   say "Staged installation under $DESTDIR (driver and service activation skipped)."
   exit 0
@@ -88,9 +88,9 @@ if dkms status -m "$MODULE" -v "$VERSION" 2>/dev/null | grep -q .; then
 fi
 rm -rf "/usr/src/${MODULE}-${VERSION}"
 install -d -m 0755 "/usr/src/${MODULE}-${VERSION}"
-install -m 0644 "$ROOT_DIR/cc60-linux/cc60.c" \
-  "$ROOT_DIR/cc60-linux/Makefile" "$ROOT_DIR/cc60-linux/dkms.conf" \
-  "$ROOT_DIR/cc60-linux/README.txt" \
+install -m 0644 "$ROOT_DIR/driver/cc60.c" \
+  "$ROOT_DIR/driver/Makefile" "$ROOT_DIR/driver/dkms.conf" \
+  "$ROOT_DIR/driver/README.txt" \
   "/usr/src/${MODULE}-${VERSION}/"
 
 dkms install "${MODULE}/${VERSION}" -k "$KERNEL"
