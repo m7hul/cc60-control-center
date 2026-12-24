@@ -1,0 +1,19 @@
+[Unit]
+Description=CC60 hardware control service
+Documentation=file:///usr/local/share/doc/cc60/README.md
+After=systemd-modules-load.service local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cc60d
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=8
+RuntimeDirectory=cc60
+RuntimeDirectoryMode=0750
+PrivateTmp=true
+Environment=PYTHONUNBUFFERED=1
+SyslogIdentifier=cc60d
+
+[Install]
+WantedBy=multi-user.target

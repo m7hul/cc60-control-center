@@ -1,0 +1,1110 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""cc60d: root service between the cc60 driver and the CC60 control center.
+
+Owns the hardware: runs lighting effects, controls profiles and fan modes,
+restores saved lighting/profile settings and switches GPU modes through
+envycontrol. Clients send one JSON object per line over a Unix socket.
+"""
+import colorsys
+import copy
+import glob
+import grp
+import json
+import logging
+import math
+import os
+import pwd
+import random
+import re
+import shutil
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+VERSION = "0.2.0"
+
+SYSFS = os.environ.get("CC60_SYSFS", "/sys/bus/platform/drivers/cc60")
+SOCKET = os.environ.get("CC60_SOCKET", "/run/cc60/cc60.sock")
+STATE = os.environ.get("CC60_STATE", "/var/lib/cc60/state.json")
+CONFIG = os.environ.get("CC60_CONFIG", "/etc/cc60/cc60d.json")
+GROUP = os.environ.get("CC60_GROUP", "wheel")
+ENVYCONTROL = os.environ.get("CC60_ENVYCONTROL", "/usr/bin/envycontrol")
+
+MAX_LINE = 65536
+TICK = 0.10                  # software animation frame time, seconds
+FAN_PERIOD = 2.0             # fan telemetry refresh, seconds
+READ_TIMEOUT = 15.0
+
+EFFECTS = ("static", "breathing", "rainbow", "random", "temperature",
+           "sequence", "firmware", "off")
+ANIMATED = ("breathing", "rainbow", "random", "temperature", "sequence")
+FIRMWARE_ALL = ("breathe", "cycle", "dance", "flash", "random", "tempo", "wave")
+FAN_MODES = ("auto", "max")
+GPU_MODES = ("integrated", "hybrid", "nvidia", "reset")
+PROFILE_NAMES = ("Quiet", "Power saving", "Performance", "Entertainment")
+
+DEFAULT_CONFIG = {
+    "firmware_effects": ["breathe"],
+    "allow_fan_max": True,
+}
+
+DEFAULT_LIGHTING = {
+    "effect": "static",
+    "color": "ffffff",
+    "brightness": 180,
+    "speed": 50,
+    "firmware": "breathe",
+    "sequence": [["ff0000", 600], ["0000ff", 600]],
+    "smooth": True,
+}
+
+COLOR_RE = re.compile(r"[0-9a-f]{6}")
+FAN_RE = re.compile(r"duty=(\d+)% temp=(\d+)C raw=0x([0-9a-fA-F]+)")
+GPU_RE = re.compile(r"\b(integrated|hybrid|nvidia)\b", re.IGNORECASE)
+
+log = logging.getLogger("cc60d")
+
+
+class Cc60Error(Exception):
+    """An error that can be shown to the user."""
+
+
+def number(value, low, high):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise Cc60Error(f"value must be an integer between {low} and {high}")
+    if not low <= value <= high:
+        raise Cc60Error(f"value must be {low}-{high}")
+    return value
+
+
+def choice(value, allowed):
+    if not isinstance(value, str) or value not in allowed:
+        raise Cc60Error("must be one of: " + ", ".join(allowed))
+    return value
+
+
+def boolean(value):
+    if not isinstance(value, bool):
+        raise Cc60Error("value must be true or false")
+    return value
+
+
+def color(value):
+    if not isinstance(value, str):
+        raise Cc60Error("colour must be RRGGBB")
+    value = value.lower().lstrip("#")
+    if not COLOR_RE.fullmatch(value):
+        raise Cc60Error("colour must be RRGGBB")
+    return value
+
+
+def sequence(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 16:
+        raise Cc60Error("sequence needs 1-16 steps")
+    out = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise Cc60Error("each sequence step needs a colour and a duration")
+        out.append([color(item[0]), number(item[1], 200, 10000)])
+    return out
+
+
+LIGHTING_CHECK = {
+    "effect": lambda v: choice(v, EFFECTS),
+    "color": color,
+    "brightness": lambda v: number(v, 0, 255),
+    "speed": lambda v: number(v, 1, 100),
+    "firmware": lambda v: choice(v, FIRMWARE_ALL),
+    "sequence": sequence,
+    "smooth": boolean,
+}
+
+
+def validate_lighting(value):
+    if not isinstance(value, dict):
+        raise Cc60Error("lighting must be an object")
+    extra = set(value) - set(LIGHTING_CHECK)
+    if extra:
+        raise Cc60Error("unknown lighting field: " + ", ".join(sorted(extra)))
+    missing = set(DEFAULT_LIGHTING) - set(value)
+    if missing:
+        raise Cc60Error("missing lighting field: " + ", ".join(sorted(missing)))
+    return {key: check(value[key]) for key, check in LIGHTING_CHECK.items()}
+
+
+# ---------------------------------------------------------------------------
+# Colour and animation helpers
+
+def rgb_parts(value):
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def mix(a, b, t):
+    t = max(0.0, min(1.0, t))
+    ca, cb = rgb_parts(a), rgb_parts(b)
+    return "".join(
+        f"{round(x * (1 - t) + y * t):02x}" for x, y in zip(ca, cb))
+
+
+def hsv(h, s=1.0, v=1.0):
+    return "".join(
+        f"{round(x * 255):02x}" for x in colorsys.hsv_to_rgb(h % 1.0, s, v))
+
+
+def breathing_period(speed):
+    return 5.0 - 0.04 * speed          # 4.96 .. 1.0 seconds
+
+
+def rainbow_period(speed):
+    return 20.0 - 0.17 * speed         # 19.83 .. 3.0 seconds
+
+
+def random_interval(speed):
+    return 4.0 - 0.03 * speed          # 3.97 .. 1.0 seconds
+
+
+def breathing_color(base, elapsed, speed):
+    factor = 0.5 + 0.5 * math.cos(2.0 * math.pi * elapsed / breathing_period(speed))
+    return mix("000000", base, factor)
+
+
+def rainbow_color(base, elapsed, speed):
+    h0 = colorsys.rgb_to_hsv(*(c / 255.0 for c in rgb_parts(base)))[0]
+    return hsv(h0 + elapsed / rainbow_period(speed))
+
+
+TEMP_STOPS = (
+    (30.0, "38bdf8"),
+    (45.0, "22c55e"),
+    (60.0, "eab308"),
+    (75.0, "f97316"),
+    (90.0, "ef4444"),
+)
+
+
+def temperature_color(temp):
+    if temp <= TEMP_STOPS[0][0]:
+        return TEMP_STOPS[0][1]
+    for (t0, c0), (t1, c1) in zip(TEMP_STOPS, TEMP_STOPS[1:]):
+        if temp <= t1:
+            return mix(c0, c1, (temp - t0) / (t1 - t0))
+    return TEMP_STOPS[-1][1]
+
+
+def sequence_at(steps, smooth, elapsed):
+    """Return the colour for a looping sequence at elapsed seconds."""
+    durations = [ms for _, ms in steps]
+    total_ms = sum(durations)
+    position = (elapsed * 1000.0) % total_ms
+    start = 0.0
+    index = 0
+    for i, duration in enumerate(durations):
+        if position < start + duration:
+            index = i
+            break
+        start += duration
+    current = steps[index][0]
+    if not smooth:
+        return current
+    previous = steps[index - 1][0] if index > 0 else steps[-1][0]
+    fraction = (position - start) / durations[index]
+    return mix(previous, current, fraction)
+
+
+# ---------------------------------------------------------------------------
+# Configuration and state
+
+def read_json(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def load_config(path):
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    if not path or not os.path.exists(path):
+        return config
+    try:
+        raw = read_json(path)
+        if not isinstance(raw, dict):
+            raise ValueError("configuration must be an object")
+        if "firmware_effects" in raw:
+            modes = raw["firmware_effects"]
+            if not isinstance(modes, list):
+                raise ValueError("firmware_effects must be a list")
+            config["firmware_effects"] = [
+                m for m in FIRMWARE_ALL if m in modes]
+        if "allow_fan_max" in raw:
+            if not isinstance(raw["allow_fan_max"], bool):
+                raise ValueError("allow_fan_max must be true or false")
+            config["allow_fan_max"] = raw["allow_fan_max"]
+    except Exception as exc:
+        log.warning("Ignoring invalid config %s: %s", path, exc)
+    return config
+
+
+def load_saved(path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        raw = read_json(path)
+        if not isinstance(raw, dict):
+            raise ValueError("state must be an object")
+        lighting = dict(DEFAULT_LIGHTING)
+        stored_lighting = raw.get("lighting", {})
+        if not isinstance(stored_lighting, dict):
+            raise ValueError("lighting must be an object")
+        lighting.update({k: v for k, v in stored_lighting.items()
+                         if k in LIGHTING_CHECK})
+        lighting = validate_lighting(lighting)
+        profile = raw.get("profile")
+        if profile is not None:
+            profile = number(profile, 0, 3)
+        pending = raw.get("gpu_pending")
+        if pending is not None:
+            if (not isinstance(pending, dict)
+                    or pending.get("mode") not in GPU_MODES
+                    or not isinstance(pending.get("boot_id"), str)):
+                pending = None
+        return {"lighting": lighting, "profile": profile,
+                "gpu_pending": pending}
+    except Exception as exc:
+        log.warning("Ignoring invalid saved state %s: %s", path, exc)
+        return None
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", "r",
+                  encoding="ascii") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Hardware access
+
+class Hardware:
+    """Serialised access to the cc60 sysfs device."""
+
+    def __init__(self, root):
+        self.root = root
+        self.lock = threading.RLock()
+        self.dev = None
+
+    def _find(self):
+        if self.dev and os.path.isdir(self.dev):
+            return self.dev
+        matches = sorted(glob.glob(os.path.join(self.root, "CLV0001*")))
+        self.dev = matches[0] if matches else None
+        return self.dev
+
+    def available(self):
+        with self.lock:
+            return self._find() is not None
+
+    def has_attr(self, attr):
+        with self.lock:
+            dev = self._find()
+            return bool(dev) and os.path.exists(os.path.join(dev, attr))
+
+    def _path(self, attr):
+        dev = self._find()
+        if not dev:
+            raise Cc60Error("cc60 driver is not available")
+        return os.path.join(dev, attr)
+
+    def write(self, attr, value):
+        data = (str(value) + "\n").encode("ascii")
+        with self.lock:
+            path = self._path(attr)
+            try:
+                fd = os.open(path, os.O_WRONLY)
+            except FileNotFoundError:
+                raise Cc60Error(f"driver does not provide {attr}") from None
+            except OSError as exc:
+                raise Cc60Error(
+                    f"cannot open {attr}: {exc.strerror or exc}") from None
+            try:
+                os.write(fd, data)
+            except OSError as exc:
+                raise Cc60Error(
+                    f"hardware rejected {attr}: {exc.strerror or exc}") from None
+            finally:
+                os.close(fd)
+
+    def read(self, attr):
+        with self.lock:
+            path = self._path(attr)
+            try:
+                with open(path, "r", encoding="ascii") as handle:
+                    return handle.read()
+            except FileNotFoundError:
+                raise Cc60Error(f"driver does not provide {attr}") from None
+            except OSError as exc:
+                raise Cc60Error(
+                    f"cannot read {attr}: {exc.strerror or exc}") from None
+
+    def set_color(self, rgb):
+        self.write("kbd_color", color(rgb))
+
+    def set_brightness(self, value):
+        self.write("kbd_brightness", number(value, 0, 255))
+
+    def set_effect(self, name):
+        self.write("kbd_effect", choice(name, ("static",) + FIRMWARE_ALL))
+
+    def set_profile(self, value):
+        self.write("profile", number(value, 0, 3))
+
+    def fan_auto(self):
+        self.write("fan_auto", 1)
+
+    def fan_max(self):
+        self.write("fan_max", 1)
+
+    def read_fan(self, index):
+        text = self.read(f"fan{index}")
+        match = FAN_RE.search(text)
+        if not match:
+            raise Cc60Error(f"unexpected fan{index} reading")
+        return {"duty": int(match.group(1)), "temp": int(match.group(2)),
+                "raw": int(match.group(3), 16)}
+
+    def module_version(self):
+        try:
+            with open("/sys/module/cc60/version", "r",
+                      encoding="ascii") as handle:
+                return handle.read().strip()
+        except OSError:
+            return None
+
+
+# ---------------------------------------------------------------------------
+# Telemetry
+
+class Telemetry(threading.Thread):
+    def __init__(self, hw):
+        super().__init__(name="cc60-telemetry", daemon=True)
+        self.hw = hw
+        self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()
+        self._fans = {"fan1": None, "fan2": None}
+        self._error = None
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+
+    def poll_once(self):
+        with self._poll_lock:
+            fans = {"fan1": None, "fan2": None}
+            error = None
+            if self.hw.available():
+                for index in (1, 2):
+                    try:
+                        fans[f"fan{index}"] = self.hw.read_fan(index)
+                    except Cc60Error as exc:
+                        error = str(exc)
+            with self._lock:
+                self._fans = fans
+                self._error = error
+
+    def run(self):
+        while not self._stop.is_set():
+            self.poll_once()
+            self._wake.wait(FAN_PERIOD)
+            self._wake.clear()
+
+    def wake(self):
+        self._wake.set()
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def get_fans(self):
+        with self._lock:
+            return copy.deepcopy(self._fans), self._error
+
+    def max_temp(self):
+        with self._lock:
+            temps = [fan["temp"] for fan in self._fans.values()
+                     if isinstance(fan, dict)]
+        return max(temps) if temps else None
+
+
+# ---------------------------------------------------------------------------
+# Lighting engine
+
+class LightingEngine:
+    """Single worker that owns keyboard writes and software animations."""
+
+    def __init__(self, hw, telemetry, firmware_modes):
+        self.hw = hw
+        self.telemetry = telemetry
+        self.firmware_modes = tuple(firmware_modes)
+        self.error = None
+        self._cv = threading.Condition()
+        self._stop = False
+        self._cmd = None
+        self._update_lock = threading.Lock()
+        self._thread = threading.Thread(
+            target=self._run, name="cc60-lighting", daemon=True)
+        self._thread.start()
+
+    def update(self, config):
+        item = {"config": copy.deepcopy(config),
+                "event": threading.Event(), "error": None}
+        with self._update_lock:
+            with self._cv:
+                if self._stop:
+                    raise Cc60Error("service is stopping")
+                self._cmd = item
+                self._cv.notify_all()
+            if not item["event"].wait(15.0):
+                raise Cc60Error("lighting change timed out")
+            if item["error"] is not None:
+                raise Cc60Error(str(item["error"]))
+
+    def close(self):
+        with self._cv:
+            self._stop = True
+            if self._cmd is not None:
+                self._cmd["error"] = Cc60Error("service is stopping")
+                self._cmd["event"].set()
+                self._cmd = None
+            self._cv.notify_all()
+        self._thread.join(timeout=2.0)
+
+    def _wait(self, seconds):
+        with self._cv:
+            if self._cmd is None and not self._stop:
+                self._cv.wait(seconds)
+
+    def _check_capability(self, cfg):
+        effect = cfg["effect"]
+        if effect not in EFFECTS:
+            raise Cc60Error("unknown lighting effect")
+        if effect == "firmware":
+            if not self.firmware_modes:
+                raise Cc60Error("this driver does not offer firmware effects")
+            if cfg["firmware"] not in self.firmware_modes:
+                raise Cc60Error(
+                    f"firmware effect '{cfg['firmware']}' is not enabled")
+
+    def _activate(self, cfg):
+        self._check_capability(cfg)
+        if not self.hw.available():
+            raise Cc60Error("cc60 driver is not available")
+        effect = cfg["effect"]
+        has_effect = self.hw.has_attr("kbd_effect")
+        if effect == "firmware":
+            self.hw.set_effect("static")
+            self.hw.set_brightness(cfg["brightness"])
+            self.hw.set_color(cfg["color"])
+            self.hw.set_effect(cfg["firmware"])
+        elif effect == "off":
+            if has_effect:
+                self.hw.set_effect("static")
+            self.hw.set_brightness(0)
+        else:
+            if has_effect:
+                self.hw.set_effect("static")
+            self.hw.set_brightness(cfg["brightness"])
+            self.hw.set_color(cfg["color"])
+
+    def _run(self):
+        current = None
+        while True:
+            with self._cv:
+                while self._cmd is None and not self._stop:
+                    self._cv.wait()
+                if self._stop:
+                    return
+                item = self._cmd
+                self._cmd = None
+            cfg = item["config"]
+            try:
+                self._activate(cfg)
+            except Exception as exc:
+                self.error = str(exc)
+                if current is not None:
+                    try:
+                        self._activate(current)
+                    except Exception as rollback:
+                        self.error = (f"{exc}; restoring previous lighting "
+                                      f"failed: {rollback}")
+                item["error"] = exc
+                item["event"].set()
+                continue
+            self.error = None
+            current = cfg
+            item["event"].set()
+            try:
+                self._animate(current)
+            except Exception as exc:
+                self.error = str(exc)
+                log.warning("Lighting animation stopped: %s", exc)
+                # Wait for the next command without burning CPU.
+                with self._cv:
+                    while self._cmd is None and not self._stop:
+                        self._cv.wait()
+
+    def _animate(self, cfg):
+        effect = cfg["effect"]
+        if effect not in ANIMATED:
+            with self._cv:
+                while self._cmd is None and not self._stop:
+                    self._cv.wait()
+            return
+
+        t0 = time.monotonic()
+        last_color = None
+        rng = random.Random()
+        random_colors = None
+
+        while True:
+            with self._cv:
+                if self._cmd is not None or self._stop:
+                    return
+            now = time.monotonic()
+            elapsed = now - t0
+            wait = TICK
+
+            if effect == "breathing":
+                col = breathing_color(cfg["color"], elapsed, cfg["speed"])
+            elif effect == "rainbow":
+                col = rainbow_color(cfg["color"], elapsed, cfg["speed"])
+            elif effect == "random":
+                interval = random_interval(cfg["speed"])
+                if random_colors is None:
+                    random_colors = [cfg["color"]]
+                index = int(elapsed / interval)
+                while len(random_colors) <= index + 1:
+                    random_colors.append(hsv(rng.random()))
+                fraction = (elapsed % interval) / interval
+                col = mix(random_colors[index], random_colors[index + 1],
+                          fraction)
+            elif effect == "sequence":
+                col = sequence_at(cfg["sequence"], cfg["smooth"], elapsed)
+            elif effect == "temperature":
+                temp = self.telemetry.max_temp()
+                col = temperature_color(temp) if temp is not None else None
+                wait = min(1.0, FAN_PERIOD)
+            else:
+                return
+
+            if col is not None and col != last_color:
+                self.hw.set_color(col)
+                last_color = col
+            self._wait(wait)
+
+
+# ---------------------------------------------------------------------------
+# GPU control
+
+class GpuController:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.current = None
+        self.error = None
+        self.available = bool(path) and os.path.isfile(path) \
+            and os.access(path, os.X_OK)
+        if not self.available:
+            self.error = "envycontrol is not installed"
+        else:
+            self.refresh()
+
+    def _run(self, args, timeout):
+        env = os.environ.copy()
+        env["PATH"] = ("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:"
+                       "/sbin:/bin")
+        return subprocess.run(
+            [self.path] + args, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=timeout, env=env, check=False)
+
+    @staticmethod
+    def _message(output):
+        text = " ".join((output or "").split())
+        return text[-400:] if text else "no output"
+
+    def refresh(self):
+        with self.lock:
+            if not self.available:
+                self.error = "envycontrol is not installed"
+                return
+            try:
+                result = self._run(["--query"], 20)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.error = f"envycontrol query failed: {exc}"
+                return
+            output = result.stdout or ""
+            if result.returncode != 0:
+                self.error = (f"envycontrol query failed: "
+                              f"{self._message(output)}")
+                return
+            match = GPU_RE.search(output)
+            if match:
+                self.current = match.group(1).lower()
+            else:
+                lines = [line.strip().lower() for line in output.splitlines()
+                         if line.strip()]
+                self.current = lines[-1] if lines else None
+            self.error = None
+
+    def switch(self, mode):
+        if not self.available:
+            raise Cc60Error("envycontrol is not installed")
+        args = ["--reset"] if mode == "reset" else ["-s", mode]
+        with self.lock:
+            try:
+                result = self._run(args, 300)
+            except subprocess.TimeoutExpired:
+                self.error = "envycontrol timed out"
+                raise Cc60Error(self.error) from None
+            except OSError as exc:
+                self.error = f"could not run envycontrol: {exc}"
+                raise Cc60Error(self.error) from None
+            if result.returncode != 0:
+                self.error = (f"envycontrol failed: "
+                              f"{self._message(result.stdout)}")
+                raise Cc60Error(self.error)
+            self.error = None
+
+
+# ---------------------------------------------------------------------------
+# Control logic
+
+class Control:
+    def __init__(self, hw, config, state_path=STATE, socket_path=SOCKET,
+                 boot=None):
+        self.hw = hw
+        self.config = config
+        self.state_path = state_path
+        self.socket_path = socket_path
+        self.boot_id = boot if boot is not None else boot_id()
+        self._lock = threading.RLock()
+        self._mutation_lock = threading.Lock()
+        self._gpu_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._user_modified = False
+
+        saved = load_saved(state_path)
+        self._pending_restore = saved is not None
+        if saved:
+            self.lighting = saved["lighting"]
+            self.profile = saved["profile"]
+            self.gpu_pending = saved["gpu_pending"]
+        else:
+            self.lighting = copy.deepcopy(DEFAULT_LIGHTING)
+            self.profile = None
+            self.gpu_pending = None
+        if self.gpu_pending and self.gpu_pending.get("boot_id") != self.boot_id:
+            self.gpu_pending = None
+        self._clear_unsupported_restore()
+
+        self.fan_mode = "auto"
+        self.startup_error = None
+        self.gpu = GpuController(os.environ.get("CC60_ENVYCONTROL", ENVYCONTROL))
+        self.telemetry = Telemetry(hw)
+        self.telemetry.start()
+        self.engine = LightingEngine(hw, self.telemetry,
+                                     self.firmware_effects())
+        self._startup_thread = threading.Thread(
+            target=self._startup, name="cc60-startup", daemon=True)
+        self._startup_thread.start()
+
+    # -- capability helpers
+
+    def firmware_effects(self):
+        if not self.hw.has_attr("kbd_effect"):
+            return []
+        return list(self.config["firmware_effects"])
+
+    def available_effects(self):
+        effects = list(EFFECTS)
+        if not self.firmware_effects():
+            effects.remove("firmware")
+        return effects
+
+    def fan_max_available(self):
+        return bool(self.config.get("allow_fan_max")
+                    and self.hw.has_attr("fan_max"))
+
+    def _clear_unsupported_restore(self):
+        # Only downgrade once the real driver is present. Before it binds we
+        # cannot tell whether firmware effects will be available.
+        lighting = self.lighting
+        if self.hw.available() and lighting["effect"] == "firmware" and \
+                lighting["firmware"] not in self.firmware_effects():
+            lighting["effect"] = "static"
+
+    # -- startup and persistence
+
+    def _startup(self):
+        while not self._stop.is_set() and not self.hw.available():
+            self._stop.wait(1.0)
+        if self._stop.is_set():
+            return
+        with self._mutation_lock:
+            if self._stop.is_set():
+                return
+            try:
+                if self.hw.available():
+                    self.hw.fan_auto()
+            except Cc60Error as exc:
+                log.warning("Could not reset fans to automatic: %s", exc)
+            if self._pending_restore and not self._user_modified:
+                self._restore()
+            self._pending_restore = False
+
+    def _restore(self):
+        with self._lock:
+            lighting = copy.deepcopy(self.lighting)
+            profile = self.profile
+        try:
+            if lighting["effect"] == "firmware" and \
+                    lighting["firmware"] not in self.firmware_effects():
+                lighting["effect"] = "static"
+            self.engine.update(lighting)
+            with self._lock:
+                self.lighting = lighting
+            if profile is not None:
+                self.hw.set_profile(profile)
+            with self._lock:
+                self._save_state_locked()
+            log.info("Restored saved lighting and profile")
+        except Cc60Error as exc:
+            with self._lock:
+                self.startup_error = f"could not restore settings: {exc}"
+            log.warning("Could not restore settings: %s", exc)
+
+    def _save_state_locked(self):
+        if not self.state_path:
+            return
+        pending = None
+        if self.gpu_pending and \
+                self.gpu_pending.get("boot_id") == self.boot_id:
+            pending = self.gpu_pending
+        data = {
+            "version": 1,
+            "lighting": self.lighting,
+            "profile": self.profile,
+            "gpu_pending": pending,
+        }
+        parent = os.path.dirname(self.state_path) or "."
+        try:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            tmp = f"{self.state_path}.tmp.{os.getpid()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(data, handle, sort_keys=True)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            log.warning("Could not save state %s: %s", self.state_path, exc)
+
+    # -- snapshots and RPC methods
+
+    def _snapshot(self):
+        with self._lock:
+            lighting = copy.deepcopy(self.lighting)
+            profile = self.profile
+            fan_mode = self.fan_mode
+            pending = None
+            if self.gpu_pending and \
+                    self.gpu_pending.get("boot_id") == self.boot_id:
+                pending = self.gpu_pending["mode"]
+            startup_error = self.startup_error
+            gpu_current = self.gpu.current
+            gpu_error = self.gpu.error
+            gpu_available = self.gpu.available
+            effects = self.available_effects()
+            firmware = self.firmware_effects()
+            fan_max = self.fan_max_available()
+        fans, fans_error = self.telemetry.get_fans()
+        driver = self.hw.available()
+        return {
+            "service_version": VERSION,
+            "driver": {"available": driver,
+                       "version": self.hw.module_version() if driver else None},
+            "capabilities": {
+                "effects": effects,
+                "firmware_effects": firmware,
+                "fan_max": fan_max,
+            },
+            "fans": fans,
+            "fans_error": fans_error,
+            "profiles": list(PROFILE_NAMES),
+            "profile": profile,
+            "fan_mode": fan_mode,
+            "lighting": lighting,
+            "lighting_error": self.engine.error,
+            "gpu": {
+                "available": gpu_available,
+                "current": gpu_current,
+                "pending": pending,
+                "error": gpu_error,
+            },
+            "startup_error": startup_error,
+        }
+
+    def get_state(self):
+        return self._snapshot()
+
+    def set_lighting(self, patch):
+        if not isinstance(patch, dict):
+            raise Cc60Error("lighting must be an object")
+        with self._mutation_lock:
+            with self._lock:
+                merged = copy.deepcopy(self.lighting)
+            merged.update(copy.deepcopy(patch))
+            merged = validate_lighting(merged)
+            if merged["effect"] == "firmware" and \
+                    merged["firmware"] not in self.firmware_effects():
+                raise Cc60Error(
+                    f"firmware effect '{merged['firmware']}' is not enabled")
+            self.engine.update(merged)
+            with self._lock:
+                self.lighting = merged
+                self._user_modified = True
+                self._pending_restore = False
+                self._save_state_locked()
+            return self._snapshot()
+
+    def set_profile(self, profile):
+        profile = number(profile, 0, 3)
+        with self._mutation_lock:
+            self.hw.set_profile(profile)
+            with self._lock:
+                self.profile = profile
+                self._user_modified = True
+                self._pending_restore = False
+                self._save_state_locked()
+            return self._snapshot()
+
+    def set_fan_mode(self, mode):
+        mode = choice(mode, FAN_MODES)
+        with self._mutation_lock:
+            if mode == "max":
+                if not self.fan_max_available():
+                    raise Cc60Error("maximum fan mode is not available")
+                self.hw.fan_max()
+            else:
+                self.hw.fan_auto()
+            with self._lock:
+                self.fan_mode = mode
+            self.telemetry.wake()
+            return self._snapshot()
+
+    def set_gpu(self, mode):
+        mode = choice(mode, GPU_MODES)
+        with self._gpu_lock:
+            self.gpu.switch(mode)
+            with self._lock:
+                self.gpu_pending = {"mode": mode, "boot_id": self.boot_id}
+                self._save_state_locked()
+            return self._snapshot()
+
+    def refresh(self):
+        self.telemetry.poll_once()
+        self.gpu.refresh()
+        return self._snapshot()
+
+    def dispatch(self, request):
+        if not isinstance(request, dict):
+            raise Cc60Error("request must be an object")
+        method = request.get("method")
+        args = request.get("args", {})
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise Cc60Error("args must be an object")
+        if method == "get_state":
+            return self.get_state()
+        if method == "set_lighting":
+            return self.set_lighting(args.get("lighting"))
+        if method == "set_profile":
+            return self.set_profile(args.get("profile"))
+        if method == "set_fan_mode":
+            return self.set_fan_mode(args.get("mode"))
+        if method == "set_gpu":
+            return self.set_gpu(args.get("mode"))
+        if method == "refresh":
+            return self.refresh()
+        if method == "ping":
+            return {"service_version": VERSION}
+        raise Cc60Error("unknown method")
+
+    def close(self):
+        self._stop.set()
+        self.engine.close()
+        self.telemetry.stop()
+        self.telemetry.join(timeout=1.5)
+        try:
+            if self.hw.available():
+                self.hw.fan_auto()
+        except Cc60Error as exc:
+            log.warning("Could not restore automatic fans on exit: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Unix socket server
+
+class ThreadingUnixServer(socketserver.ThreadingMixIn,
+                          socketserver.UnixStreamServer):
+    daemon_threads = True
+    block_on_close = False
+    allow_reuse_address = True
+    request_queue_size = 32
+
+
+def wheel_gid():
+    try:
+        return grp.getgrnam(GROUP).gr_gid
+    except KeyError:
+        return None
+
+
+def peer_allowed(uid):
+    if uid == 0:
+        return True
+    gid = wheel_gid()
+    if gid is None:
+        return False
+    try:
+        entry = pwd.getpwuid(uid)
+        groups = os.getgrouplist(entry.pw_name, entry.pw_gid)
+    except (KeyError, OSError):
+        return False
+    return gid in groups
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def _send(self, payload):
+        data = (json.dumps(payload, allow_nan=False) + "\n").encode("utf-8")
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def handle(self):
+        try:
+            raw = self.request.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _gid = struct.unpack("3i", raw)
+        except OSError:
+            self._send({"ok": False, "error": "could not verify client"})
+            return
+        if not peer_allowed(uid):
+            self._send({"ok": False,
+                        "error": "permission denied (wheel group required)"})
+            return
+        self.request.settimeout(READ_TIMEOUT)
+        try:
+            line = self.rfile.readline(MAX_LINE + 1)
+        except (OSError, socket.timeout):
+            return
+        if not line:
+            return
+        if len(line) > MAX_LINE or not line.endswith(b"\n"):
+            self._send({"ok": False, "error": "request too large"})
+            return
+        self.request.settimeout(None)
+        try:
+            request = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send({"ok": False, "error": "invalid JSON request"})
+            return
+        try:
+            result = self.server.control.dispatch(request)
+        except Cc60Error as exc:
+            self._send({"ok": False, "error": str(exc)})
+            return
+        except Exception:
+            log.exception("Unhandled request error")
+            self._send({"ok": False, "error": "internal service error"})
+            return
+        self._send({"ok": True, "result": result})
+
+
+def create_server(control):
+    path = control.socket_path
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o750, exist_ok=True)
+    gid = wheel_gid()
+    if os.geteuid() == 0:
+        if gid is not None:
+            os.chown(directory, 0, gid)
+        os.chmod(directory, 0o750)
+    else:
+        os.chmod(directory, 0o700)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        if not stat.S_ISSOCK(info.st_mode):
+            raise Cc60Error(f"refusing to replace non-socket {path}")
+        os.unlink(path)
+    server = ThreadingUnixServer(path, Handler)
+    server.control = control
+    if os.geteuid() == 0 and gid is not None:
+        os.chown(path, 0, gid)
+    os.chmod(path, 0o660)
+    server.timeout = 0.2
+    return server
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s cc60d: %(message)s")
+    config = load_config(CONFIG)
+    hw = Hardware(SYSFS)
+    control = Control(hw, config, state_path=STATE, socket_path=SOCKET)
+    try:
+        server = create_server(control)
+    except Exception:
+        control.close()
+        raise
+    stop = threading.Event()
+
+    def on_signal(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    log.info("listening on %s", SOCKET)
+    try:
+        while not stop.is_set():
+            server.handle_request()
+    finally:
+        server.server_close()
+        control.close()
+        try:
+            os.unlink(SOCKET)
+        except OSError:
+            pass
+        log.info("stopped")
+
+
+if __name__ == "__main__":
+    main()

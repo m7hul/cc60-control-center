@@ -1,0 +1,4 @@
+{
+  "firmware_effects": ["breathe"],
+  "allow_fan_max": true
+}

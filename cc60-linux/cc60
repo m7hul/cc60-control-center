@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# usage: cc60 status | profile 0-3 | color RRGGBB | brightness 0-255
+#        cc60 effect [list|static|breathe|cycle|dance|flash|random|tempo|wave]
+#        cc60 auto | max | gpu [query|integrated|hybrid|nvidia|reset]
+if [ "$1" = gpu ]; then   # works without the cc60 driver
+  command -v envycontrol >/dev/null || { echo "envycontrol is not installed"; exit 1; }
+  case "${2:-query}" in
+    query) exec envycontrol --query ;;
+    integrated|hybrid|nvidia) sudo "$(command -v envycontrol)" -s "$2" && echo "Reboot to apply." ;;
+    reset) sudo "$(command -v envycontrol)" --reset && echo "Reboot to apply." ;;
+    *) sed -n 2,4p "$0"; exit 1 ;;
+  esac
+  exit
+fi
+D=/sys/bus/platform/drivers/cc60
+dev=$(ls -d $D/CLV0001* 2>/dev/null | head -n1)
+[ -n "$dev" ] || { echo "cc60 driver is not bound (module not loaded, or no CLV0001 device)"; exit 1; }
+case "$1" in
+  status) echo "fan1: $(cat $dev/fan1)"; echo "fan2: $(cat $dev/fan2)"; exit ;;
+  profile) f=profile ;;
+  color) f=kbd_color ;;
+  brightness) f=kbd_brightness ;;
+  auto) f=fan_auto; set -- auto 1 ;;
+  max) f=fan_max; set -- max 1 ;;
+  effect)
+    if [ "${2:-list}" = list ]; then cat "$dev/kbd_effects" 2>/dev/null || echo "effect control not supported"; exit; fi
+    f=kbd_effect ;;
+  *) sed -n 2,4p "$0"; exit 1 ;;
+esac
+[ -n "$2" ] || { sed -n 2,4p "$0"; exit 1; }
+echo "$2" | sudo tee "$dev/$f" >/dev/null

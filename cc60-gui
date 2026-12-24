@@ -1,0 +1,1700 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""CC60 Control Center - GTK 4 + libadwaita front end for cc60d.
+
+The window talks only to the cc60d Unix socket; it never needs root.
+"""
+import copy
+import json
+import os
+import re
+import socket
+import threading
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "io.github.cc60.ControlCenter"
+VERSION = "0.2.0"
+SERVICE_VERSION = "0.2.0"
+SOCKET = os.environ.get("CC60_SOCKET", "/run/cc60/cc60.sock")
+
+
+def _config_dir():
+    base = os.environ.get("CC60_GUI_CONFIG_DIR")
+    if base:
+        return base
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    return os.path.join(base, "cc60-gui")
+
+
+PRESETS_PATH = os.path.join(_config_dir(), "presets.json")
+
+EFFECTS = ("static", "breathing", "rainbow", "random", "temperature",
+           "sequence", "firmware", "off")
+EFFECT_LABELS = {
+    "static": "Static",
+    "breathing": "Breathing",
+    "rainbow": "Rainbow",
+    "random": "Random colours",
+    "temperature": "Follow temperature",
+    "sequence": "Custom sequence",
+    "firmware": "Built-in (firmware)",
+    "off": "Off",
+}
+EFFECT_NOTES = {
+    "static": "One colour across the whole keyboard.",
+    "breathing": "Smoothly fades the selected colour.",
+    "rainbow": "Gradually moves through the colour spectrum.",
+    "random": "Blends between random colours.",
+    "temperature": "Colour follows the warmest fan sensor.",
+    "sequence": "Plays your light macro in a loop.",
+    "firmware": "Uses an effect built into the keyboard firmware.",
+    "off": "Turns the keyboard backlight off.",
+}
+FIRMWARE_ALL = ("breathe", "cycle", "dance", "flash", "random", "tempo", "wave")
+FIRMWARE_LABELS = {
+    "breathe": "Breathing",
+    "cycle": "Colour cycle",
+    "dance": "Dance",
+    "flash": "Flash",
+    "random": "Random colour",
+    "tempo": "Tempo",
+    "wave": "Wave",
+}
+FAN_MODES = ("auto", "max")
+GPU_MODES = ("integrated", "hybrid", "nvidia")
+GPU_LABELS = {"integrated": "Integrated", "hybrid": "Hybrid",
+              "nvidia": "NVIDIA", "reset": "distribution default"}
+GPU_DESCRIPTIONS = {
+    "integrated": "Intel graphics only. Longest battery life.",
+    "hybrid": "Intel by default, NVIDIA on demand.",
+    "nvidia": "NVIDIA renders everything. Most power draw.",
+}
+DEFAULT_PROFILES = ("Quiet", "Power saving", "Performance", "Entertainment")
+DEFAULT_LIGHTING = {
+    "effect": "static",
+    "color": "ffffff",
+    "brightness": 180,
+    "speed": 50,
+    "firmware": "breathe",
+    "sequence": [["ff0000", 600], ["0000ff", 600]],
+    "smooth": True,
+}
+SWATCHES = [
+    ("ffffff", "White"), ("ffd9a8", "Warm white"), ("ff3b30", "Red"),
+    ("ff8c1a", "Orange"), ("ffd60a", "Yellow"), ("34c759", "Green"),
+    ("00e5ff", "Cyan"), ("2f6bff", "Blue"), ("9b5cff", "Purple"),
+    ("ff3cc7", "Magenta"), ("ff7aa8", "Pink"), ("000000", "Black"),
+]
+SWATCH_HEX = {value for value, _ in SWATCHES}
+COLOR_RE = re.compile(r"[0-9a-f]{6}")
+
+
+# ---------------------------------------------------------------------------
+# Helpers shared with tests
+
+def rgba_to_hex(rgba):
+    return "".join(
+        f"{max(0, min(255, round(x * 255))):02x}"
+        for x in (rgba.red, rgba.green, rgba.blue))
+
+
+def hex_to_rgba(value):
+    rgba = Gdk.RGBA()
+    rgba.parse("#" + value)
+    return rgba
+
+
+def normalize_lighting(value):
+    if not isinstance(value, dict):
+        raise ValueError("lighting must be an object")
+    out = {}
+    effect = value.get("effect", "static")
+    if effect not in EFFECTS:
+        raise ValueError("unknown effect")
+    out["effect"] = effect
+    color = value.get("color", "ffffff")
+    if not isinstance(color, str):
+        raise ValueError("colour must be RRGGBB")
+    color = color.lower().lstrip("#")
+    if not COLOR_RE.fullmatch(color):
+        raise ValueError("colour must be RRGGBB")
+    out["color"] = color
+    for key, low, high, default in (
+            ("brightness", 0, 255, 180), ("speed", 1, 100, 50)):
+        raw = value.get(key, default)
+        if isinstance(raw, bool) or not isinstance(raw, int) \
+                or not low <= raw <= high:
+            raise ValueError(f"{key} must be {low}-{high}")
+        out[key] = raw
+    firmware = value.get("firmware", "breathe")
+    if firmware not in FIRMWARE_ALL:
+        raise ValueError("unknown firmware effect")
+    out["firmware"] = firmware
+    raw_seq = value.get("sequence", DEFAULT_LIGHTING["sequence"])
+    if not isinstance(raw_seq, list) or not 1 <= len(raw_seq) <= 16:
+        raise ValueError("sequence needs 1-16 steps")
+    steps = []
+    for item in raw_seq:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError("each step needs a colour and duration")
+        c, ms = item
+        if not isinstance(c, str):
+            raise ValueError("step colour must be RRGGBB")
+        c = c.lower().lstrip("#")
+        if not COLOR_RE.fullmatch(c):
+            raise ValueError("step colour must be RRGGBB")
+        if isinstance(ms, bool) or not isinstance(ms, int) \
+                or not 200 <= ms <= 10000:
+            raise ValueError("step duration must be 200-10000 ms")
+        steps.append([c, ms])
+    out["sequence"] = steps
+    smooth = value.get("smooth", True)
+    if not isinstance(smooth, bool):
+        raise ValueError("smooth must be true or false")
+    out["smooth"] = smooth
+    return out
+
+
+def load_presets(path=PRESETS_PATH):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict) or not isinstance(raw.get("presets"), list):
+        return []
+    presets = []
+    names = set()
+    for item in raw["presets"]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str):
+            continue
+        name = name.strip()[:40]
+        if not name or name in names:
+            continue
+        try:
+            lighting = normalize_lighting(item.get("lighting"))
+        except ValueError:
+            continue
+        presets.append({"name": name, "lighting": lighting})
+        names.add(name)
+        if len(presets) >= 50:
+            break
+    return presets
+
+
+def save_presets(presets, path=PRESETS_PATH):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    data = {"version": 1, "presets": presets}
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _fmt_temp(fan):
+    if not fan:
+        return "Unavailable"
+    return f"{fan['duty']} % · {fan['temp']} °C"
+
+
+class ServiceError(Exception):
+    pass
+
+
+class Client:
+    def __init__(self, path=SOCKET):
+        self.path = path
+
+    def request(self, method, args=None, timeout=5.0):
+        payload = {"method": method, "args": args or {}}
+        wire = json.dumps(payload).encode("utf-8") + b"\n"
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect(self.path)
+                sock.sendall(wire)
+                chunks = []
+                total = 0
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if b"\n" in chunk:
+                        break
+                    if total > 2_000_000:
+                        raise ServiceError("service response too large")
+        except ServiceError:
+            raise
+        except FileNotFoundError:
+            raise ServiceError("CC60 service is not running") from None
+        except PermissionError:
+            raise ServiceError(
+                "permission denied (your user must be in the wheel group)"
+            ) from None
+        except socket.timeout:
+            raise ServiceError("CC60 service timed out") from None
+        except OSError as exc:
+            raise ServiceError(f"CC60 service unavailable: {exc}") from None
+        data = b"".join(chunks).split(b"\n", 1)[0]
+        if not data:
+            raise ServiceError("CC60 service closed the connection")
+        try:
+            response = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ServiceError("invalid response from CC60 service") from None
+        if not isinstance(response, dict):
+            raise ServiceError("invalid response from CC60 service")
+        if not response.get("ok"):
+            raise ServiceError(str(response.get("error", "request failed")))
+        return response.get("result")
+
+
+STYLE = """
+.cc60-swatch {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 1px solid alpha(currentColor, 0.28);
+  background-image: none;
+}
+.cc60-swatch-selected {
+  box-shadow: 0 0 0 2px @window_bg_color, 0 0 0 4px @accent_bg_color;
+}
+.cc60-swatch:disabled {
+  opacity: 0.45;
+}
+.cc60-color-button {
+  min-width: 32px;
+  min-height: 32px;
+}
+.cc60-segmented {
+  margin: 10px;
+}
+.cc60-step-box {
+  margin-top: 4px;
+  margin-bottom: 4px;
+}
+.cc60-fan-bar {
+  min-height: 6px;
+  min-width: 130px;
+}
+.cc60-fan-bar > trough {
+  min-height: 6px;
+  border-radius: 9999px;
+}
+.cc60-fan-bar > trough > progress {
+  min-height: 6px;
+  border-radius: 9999px;
+}
+.cc60-now-value {
+  font-feature-settings: "tnum";
+}
+.cc60-step-index {
+  font-feature-settings: "tnum";
+}
+.cc60-diagnostics-value {
+  font-feature-settings: "tnum";
+}
+"""
+
+
+def install_css(display):
+    rules = [STYLE]
+    for value, _ in SWATCHES:
+        rules.append(
+            f"button.cc60-swatch-{value} {{ background-color: #{value}; }}")
+    provider = Gtk.CssProvider()
+    provider.load_from_data("\n".join(rules).encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_display(
+        display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+# ---------------------------------------------------------------------------
+# Small widget helpers
+
+def action_row(title, subtitle=None, suffix=None):
+    row = Adw.ActionRow(title=title)
+    if subtitle:
+        row.set_subtitle(subtitle)
+    if suffix is not None:
+        suffix.set_valign(Gtk.Align.CENTER)
+        row.add_suffix(suffix)
+    return row
+
+
+def make_color_button(rgba, callback, tooltip=None):
+    dialog = Gtk.ColorDialog(with_alpha=False)
+    button = Gtk.ColorDialogButton(dialog=dialog, valign=Gtk.Align.CENTER)
+    button.set_rgba(rgba)
+    button.add_css_class("cc60-color-button")
+    if tooltip:
+        button.set_tooltip_text(tooltip)
+    button.connect("notify::rgba", callback)
+    return button
+
+
+# ---------------------------------------------------------------------------
+# Main window
+
+class ControlCenterWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(
+            application=app,
+            title="CC60 Control Center",
+            default_width=860,
+            default_height=700,
+        )
+        self.set_size_request(680, 540)
+        self.client = Client(SOCKET)
+        self.state = None
+        self.connected = False
+        self._closing = False
+        self._updating = False
+        self._poll_busy = False
+        self._connect_error = None
+
+        self._lighting_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="cc60-lighting")
+        self._mutation_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="cc60-actions")
+        self._gpu_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="cc60-gpu")
+
+        self._edit_seq = 0
+        self._applied_seq = 0
+        self._pending_lighting = 0
+        self._debounce_id = 0
+        self._confirmed_lighting = copy.deepcopy(DEFAULT_LIGHTING)
+        self._displayed_lighting = None
+        self._displayed_sequence = None
+        self._effect_keys = []
+        self._firmware_keys = []
+        self._other_busy = False
+        self._gpu_busy = False
+
+        self._presets = load_presets(PRESETS_PATH)
+        self._preset_index = -1
+        self.profile_buttons = []
+        self.fan_buttons = {}
+        self.gpu_mode_buttons = {}
+        self._step_rows = []
+
+        self._build_ui()
+        self.connect("close-request", self._on_close)
+        self._refresh_from_service()
+        GLib.timeout_add_seconds(2, self._poll_tick)
+
+    # -- UI construction -----------------------------------------------------
+
+    def _build_ui(self):
+        self._build_actions()
+
+        header = Adw.HeaderBar()
+        self.view_switcher = Adw.ViewSwitcher(
+            policy=Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(self.view_switcher)
+
+        menu = Gio.Menu()
+        menu.append("Refresh", "win.refresh")
+        menu.append("Diagnostics", "win.diagnostics")
+        menu.append("About CC60 Control Center", "win.about")
+        menu_button = Gtk.MenuButton(
+            icon_name="open-menu-symbolic", menu_model=menu,
+            tooltip_text="Main menu")
+        header.pack_end(menu_button)
+
+        self.banner = Adw.Banner()
+        self.banner.connect("button-clicked", lambda *_: self._refresh_from_service())
+        self.banner.set_revealed(False)
+
+        self.stack = Adw.ViewStack()
+        self.stack.set_vexpand(True)
+        for widget, name, title, icon in (
+                (self._build_lighting_page(), "lighting", "Lighting",
+                 "input-keyboard-symbolic"),
+                (self._build_fans_page(), "fans", "Fans",
+                 "weather-windy-symbolic"),
+                (self._build_graphics_page(), "graphics", "Graphics",
+                 "video-display-symbolic")):
+            self.stack.add_titled_with_icon(widget, name, title, icon)
+        self.view_switcher.set_stack(self.stack)
+        self.stack.set_sensitive(False)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(self.banner)
+        content.append(self.stack)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(content)
+
+        self.toasts = Adw.ToastOverlay(child=toolbar)
+        self.set_content(self.toasts)
+        self._install_css()
+
+    def _install_css(self):
+        display = Gdk.Display.get_default()
+        if display is not None:
+            install_css(display)
+
+    def _build_actions(self):
+        for name, callback in (("refresh", lambda *_: self._refresh_from_service(True)),
+                               ("diagnostics", lambda *_: self._show_diagnostics()),
+                               ("about", lambda *_: self._show_about())):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            self.add_action(action)
+
+    def _build_lighting_page(self):
+        page = Adw.PreferencesPage()
+
+        group = Adw.PreferencesGroup(title="Keyboard light")
+        page.add(group)
+
+        self.effect_row = Adw.ComboRow(title="Effect")
+        self.effect_row.connect("notify::selected", self._on_effect_changed)
+        group.add(self.effect_row)
+
+        self.color_row = Adw.ActionRow(title="Colour")
+        self.hex_label = Gtk.Label(label="#ffffff", valign=Gtk.Align.CENTER,
+                                   css_classes=["cc60-now-value", "dim-label"])
+        self.color_button = make_color_button(
+            hex_to_rgba(DEFAULT_LIGHTING["color"]),
+            self._on_color_button_changed, "Choose keyboard colour")
+        self.color_row.add_suffix(self.hex_label)
+        self.color_row.add_suffix(self.color_button)
+        self.color_button.set_valign(Gtk.Align.CENTER)
+        self.hex_label.set_valign(Gtk.Align.CENTER)
+        group.add(self.color_row)
+
+        self.palette_box = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE,
+            max_children_per_line=12, homogeneous=True,
+            column_spacing=8, row_spacing=8, halign=Gtk.Align.CENTER,
+            margin_top=10, margin_bottom=10, margin_start=10,
+            margin_end=10, css_classes=["cc60-palette"])
+        self.swatch_buttons = {}
+        for value, name in SWATCHES:
+            button = Gtk.Button(
+                tooltip_text=name,
+                valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER,
+                css_classes=["cc60-swatch", f"cc60-swatch-{value}"])
+            button.connect("clicked", self._on_swatch_clicked, value)
+            self.swatch_buttons[value] = button
+            self.palette_box.append(button)
+        group.add(self.palette_box)
+
+        self.brightness_row = Adw.ActionRow(title="Brightness")
+        self.brightness_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 0, 255, 1)
+        self.brightness_scale.set_size_request(220, -1)
+        self.brightness_scale.set_digits(0)
+        self.brightness_scale.set_draw_value(True)
+        self.brightness_scale.set_value_pos(Gtk.PositionType.LEFT)
+        self.brightness_scale.set_valign(Gtk.Align.CENTER)
+        self.brightness_scale.connect("value-changed",
+                                      self._on_brightness_changed)
+        self.brightness_row.add_suffix(self.brightness_scale)
+        group.add(self.brightness_row)
+
+        self.speed_row = Adw.ActionRow(title="Speed")
+        self.speed_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 1, 100, 1)
+        self.speed_scale.set_size_request(220, -1)
+        self.speed_scale.set_digits(0)
+        self.speed_scale.set_draw_value(True)
+        self.speed_scale.set_value_pos(Gtk.PositionType.LEFT)
+        self.speed_scale.set_valign(Gtk.Align.CENTER)
+        self.speed_scale.connect("value-changed", self._on_speed_changed)
+        self.speed_row.add_suffix(self.speed_scale)
+        group.add(self.speed_row)
+
+        self.firmware_row = Adw.ComboRow(title="Built-in effect")
+        self.firmware_row.connect("notify::selected",
+                                  self._on_firmware_changed)
+        group.add(self.firmware_row)
+
+        # Light macro / custom sequence
+        self.seq_group = Adw.PreferencesGroup(
+            title="Light macro",
+            description="Colours play in order and repeat. "
+                        "Each step lasts 0.2–10 seconds.")
+        self.seq_group.set_header_suffix(
+            action_row_button("Add step", "list-add-symbolic",
+                              self._on_add_step, "Add step"))
+        page.add(self.seq_group)
+
+        self.smooth_row = Adw.SwitchRow(title="Fade between steps")
+        self.smooth_row.connect("notify::active", self._on_smooth_changed)
+        self.seq_group.add(self.smooth_row)
+
+        # Saved presets
+        preset_group = Adw.PreferencesGroup(
+            title="Presets",
+            description="Save the current colour, effect and macro "
+                        "as a reusable lighting setup.")
+        page.add(preset_group)
+
+        self.preset_row = Adw.ComboRow(title="Saved presets")
+        self.apply_preset_button = Gtk.Button(
+            icon_name="object-select-symbolic", valign=Gtk.Align.CENTER,
+            tooltip_text="Apply selected preset", css_classes=["flat"])
+        self.apply_preset_button.connect("clicked",
+                                         lambda *_: self._apply_selected_preset())
+        self.delete_preset_button = Gtk.Button(
+            icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+            tooltip_text="Delete selected preset", css_classes=["flat"])
+        self.delete_preset_button.connect("clicked",
+                                          lambda *_: self._delete_selected_preset())
+        self.preset_row.add_suffix(self.apply_preset_button)
+        self.preset_row.add_suffix(self.delete_preset_button)
+        self.preset_row.connect("notify::selected", self._on_preset_selected)
+        preset_group.add(self.preset_row)
+
+        self.save_entry = Adw.EntryRow(title="Preset name")
+        self.save_entry.set_show_apply_button(True)
+        self.save_entry.connect("apply", self._on_save_preset)
+        preset_group.add(self.save_entry)
+
+        # Initial displayed state before the service replies.
+        self._rebuild_effect_model(list(EFFECTS))
+        self._rebuild_firmware_model(["breathe"])
+        self._display_lighting(copy.deepcopy(DEFAULT_LIGHTING))
+        self._rebuild_preset_model()
+        return page
+
+    def _build_fans_page(self):
+        page = Adw.PreferencesPage()
+
+        now_group = Adw.PreferencesGroup(title="Now")
+        page.add(now_group)
+        self.fan_rows = {}
+        for index in (1, 2):
+            subtitle = Gtk.Label(label="—", xalign=1.0,
+                                 css_classes=["cc60-now-value", "dim-label"],
+                                 valign=Gtk.Align.CENTER)
+            bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER,
+                                  css_classes=["cc60-fan-bar"])
+            bar.set_size_request(150, -1)
+            bar.set_fraction(0.0)
+            suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                             spacing=12, valign=Gtk.Align.CENTER)
+            suffix.append(subtitle)
+            suffix.append(bar)
+            row = action_row(f"Fan {index}", suffix=suffix)
+            now_group.add(row)
+            self.fan_rows[index] = (row, subtitle, bar)
+
+        profile_group = Adw.PreferencesGroup(
+            title="Performance profile",
+            description="Changes the firmware's fan and power profile. "
+                        "Profile 0 is listed first.")
+        page.add(profile_group)
+        self.profile_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True,
+            spacing=0, css_classes=["linked", "cc60-segmented"])
+        first = None
+        for index in range(4):
+            button = Gtk.ToggleButton(label=DEFAULT_PROFILES[index],
+                                      hexpand=True)
+            if first is None:
+                first = button
+            else:
+                button.set_group(first)
+            button.connect("toggled", self._on_profile_toggled, index)
+            self.profile_buttons.append(button)
+            self.profile_box.append(button)
+        profile_group.add(self.profile_box)
+
+        self.fan_group = Adw.PreferencesGroup(
+            title="Fan mode",
+            description="Maximum runs both fans at full speed. "
+                        "Automatic is restored when the service stops "
+                        "or the laptop restarts.")
+        page.add(self.fan_group)
+        self.fan_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, homogeneous=True,
+            spacing=0, css_classes=["linked", "cc60-segmented"])
+        fan_first = None
+        for key, label in (("auto", "Automatic"), ("max", "Maximum")):
+            button = Gtk.ToggleButton(label=label, hexpand=True)
+            if fan_first is None:
+                fan_first = button
+            else:
+                button.set_group(fan_first)
+            button.connect("toggled", self._on_fan_toggled, key)
+            self.fan_buttons[key] = button
+            self.fan_box.append(button)
+        self.fan_group.add(self.fan_box)
+        return page
+
+    def _build_graphics_page(self):
+        wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.gpu_banner = Adw.Banner()
+        self.gpu_banner.set_revealed(False)
+        wrapper.append(self.gpu_banner)
+
+        page = Adw.PreferencesPage()
+        wrapper.append(page)
+
+        current_group = Adw.PreferencesGroup(title="Graphics")
+        page.add(current_group)
+        self.gpu_current_value = Gtk.Label(
+            label="—", xalign=1.0, css_classes=["cc60-now-value", "dim-label"],
+            valign=Gtk.Align.CENTER)
+        self.gpu_current_row = action_row(
+            "Current mode", suffix=self.gpu_current_value)
+        current_group.add(self.gpu_current_row)
+
+        switch_group = Adw.PreferencesGroup(
+            title="Switch mode",
+            description="Switching takes a moment and applies after a reboot.")
+        page.add(switch_group)
+        for mode in GPU_MODES:
+            button = Gtk.Button(label="Switch", valign=Gtk.Align.CENTER)
+            button.connect("clicked", self._on_gpu_clicked, mode)
+            row = action_row(GPU_LABELS[mode],
+                             GPU_DESCRIPTIONS.get(mode), suffix=button)
+            switch_group.add(row)
+            self.gpu_mode_buttons[mode] = (row, button)
+
+        reset_button = Gtk.Button(label="Reset", valign=Gtk.Align.CENTER)
+        reset_button.connect("clicked", self._on_gpu_clicked, "reset")
+        reset_row = action_row(
+            "Undo envycontrol changes",
+            "Restores the distribution's default graphics setup.",
+            suffix=reset_button)
+        switch_group.add(reset_row)
+        self.gpu_mode_buttons["reset"] = (reset_row, reset_button)
+        return wrapper
+
+    # -- service communication ----------------------------------------------
+
+    def _deliver(self, callback, result, error):
+        if self._closing:
+            return False
+        try:
+            callback(result, error)
+        except Exception:
+            traceback.print_exc()
+        return False
+
+    def _run_async(self, executor, method, args, callback, timeout=5.0):
+        def worker():
+            result = error = None
+            try:
+                result = self.client.request(method, args, timeout=timeout)
+            except Exception as exc:  # delivered to the UI thread
+                error = exc
+            if not self._closing:
+                GLib.idle_add(self._deliver, callback, result, error)
+        executor.submit(worker)
+
+    def _refresh_from_service(self, refresh_gpu=False):
+        if self._closing:
+            return
+        seen_busy = self._poll_busy
+        if seen_busy and not refresh_gpu:
+            return
+        if not refresh_gpu:
+            self._poll_busy = True
+
+        def worker():
+            try:
+                state = self.client.request(
+                    "refresh" if refresh_gpu else "get_state", None,
+                    timeout=25.0 if refresh_gpu else 3.0)
+                error = None
+            except Exception as exc:
+                state = None
+                error = exc
+            GLib.idle_add(self._refresh_done, state, error, not refresh_gpu)
+
+        threading.Thread(target=worker, daemon=True,
+                         name="cc60-poll").start()
+
+    def _refresh_done(self, state, error, was_poll):
+        if was_poll:
+            self._poll_busy = False
+        if self._closing:
+            return False
+        if error is not None:
+            self._set_connected(False, str(error))
+            return False
+        self._set_connected(True, None)
+        self._apply_state(state, source="poll")
+        return False
+
+    def _poll_tick(self):
+        if self._closing:
+            return False
+        self._refresh_from_service()
+        return True
+
+    def _set_connected(self, connected, error):
+        changed = connected != self.connected
+        self.connected = connected
+        self._connect_error = error
+        self.stack.set_sensitive(connected)
+        self._update_banner()
+        if changed:
+            self._update_action_sensitivity()
+        if not connected and error:
+            self._update_banner()
+
+    def _update_banner(self):
+        state = self.state
+        if not self.connected:
+            self.banner.set_title(
+                self._connect_error or "CC60 service is not running.")
+            self.banner.set_button_label("Retry")
+            self.banner.set_revealed(True)
+            return
+        if state and not state.get("driver", {}).get("available"):
+            self.banner.set_title("The cc60 driver is not available.")
+            self.banner.set_button_label("Retry")
+            self.banner.set_revealed(True)
+            return
+        lighting_error = state.get("lighting_error") if state else None
+        if lighting_error:
+            self.banner.set_title(f"Keyboard light: {lighting_error}")
+            self.banner.set_button_label("")
+            self.banner.set_revealed(True)
+            return
+        self.banner.set_revealed(False)
+
+    def _apply_state(self, state, source="action"):
+        if not state or self._closing:
+            return
+        previous = self.state
+        edit_busy = bool(self._debounce_id or self._pending_lighting)
+        local_lighting = None
+        if edit_busy and self.state is not None:
+            local_lighting = copy.deepcopy(self._lighting())
+        self.state = state
+        if local_lighting is not None:
+            self.state["lighting"] = local_lighting
+        caps = state.get("capabilities", {})
+        effects = caps.get("effects", list(EFFECTS))
+        firmware = caps.get("firmware_effects", [])
+        if effects != self._effect_keys:
+            self._rebuild_effect_model(effects)
+        if firmware != self._firmware_keys:
+            self._rebuild_firmware_model(firmware)
+        self._update_dynamic()
+        if not edit_busy:
+            self._confirmed_lighting = copy.deepcopy(state["lighting"])
+            if self._displayed_lighting != state["lighting"]:
+                self._display_lighting(state["lighting"])
+        if not self._other_busy:
+            self._display_profile(state.get("profile"))
+            self._display_fan_mode(state.get("fan_mode", "auto"))
+        if not self._gpu_busy:
+            self._display_gpu(state.get("gpu", {}))
+        self._update_action_sensitivity()
+        self._update_banner()
+        # Surface newly observed hardware problems once, without being noisy.
+        if previous is not None:
+            if (state.get("startup_error")
+                    and state.get("startup_error") != previous.get("startup_error")):
+                self._toast(state["startup_error"])
+            if (state.get("lighting_error")
+                    and state.get("lighting_error") != previous.get("lighting_error")):
+                self._toast("Keyboard light: " + state["lighting_error"])
+
+    def _update_dynamic(self):
+        state = self.state
+        if not state:
+            return
+        fans = state.get("fans", {})
+        for index in (1, 2):
+            row, label, bar = self.fan_rows[index]
+            fan = fans.get(f"fan{index}")
+            label.set_text(_fmt_temp(fan))
+            bar.set_fraction((fan.get("duty", 0) / 100.0) if fan else 0.0)
+            if fan:
+                row.set_subtitle(
+                    f"{fan['duty']} % duty · {fan['temp']} °C "
+                    f"(raw 0x{fan['raw']:08x})")
+            elif state.get("fans_error"):
+                row.set_subtitle(state["fans_error"])
+            else:
+                row.set_subtitle("Waiting for the driver")
+        # Re-query capabilities that can change when the driver appears.
+        max_ok = bool(state.get("capabilities", {}).get("fan_max"))
+        self.fan_buttons["max"].set_visible(max_ok)
+        if not max_ok:
+            self.fan_group.set_description(
+                "Automatic fan control only on this hardware. "
+                "The service restores automatic control when it stops.")
+        else:
+            self.fan_group.set_description(
+                "Maximum runs both fans at full speed. Automatic is restored "
+                "when the service stops or the laptop restarts.")
+
+    # -- lighting controls ---------------------------------------------------
+
+    def _lighting(self):
+        if not self.state:
+            self.state = {"lighting": copy.deepcopy(DEFAULT_LIGHTING)}
+        return self.state["lighting"]
+
+    def _rebuild_effect_model(self, effects):
+        self._effect_keys = list(effects)
+        labels = [EFFECT_LABELS.get(key, key) for key in self._effect_keys]
+        was_updating = self._updating
+        self._updating = True
+        self.effect_row.set_model(Gtk.StringList.new(labels))
+        self._updating = was_updating
+        current = self._lighting().get("effect")
+        if current in self._effect_keys:
+            self._updating = True
+            self.effect_row.set_selected(self._effect_keys.index(current))
+            self._updating = False
+        self._update_effect_note()
+
+    def _rebuild_firmware_model(self, firmware):
+        self._firmware_keys = list(firmware)
+        labels = [FIRMWARE_LABELS.get(key, key) for key in self._firmware_keys]
+        if not labels:
+            labels = ["Not available"]
+        was_updating = self._updating
+        self._updating = True
+        self.firmware_row.set_model(Gtk.StringList.new(labels))
+        current = self._lighting().get("firmware")
+        if current in self._firmware_keys:
+            self.firmware_row.set_selected(self._firmware_keys.index(current))
+        self.firmware_row.set_sensitive(bool(self._firmware_keys))
+        self._updating = was_updating
+
+    def _display_lighting(self, lighting):
+        lighting = normalize_lighting(lighting)
+        self._displayed_lighting = copy.deepcopy(lighting)
+        self._updating = True
+        self.state["lighting"] = copy.deepcopy(lighting)
+
+        effect = lighting["effect"]
+        if effect not in self._effect_keys:
+            self._rebuild_effect_model(self._effect_keys + [effect])
+        self.effect_row.set_selected(self._effect_keys.index(effect))
+        if lighting["firmware"] in self._firmware_keys:
+            self.firmware_row.set_selected(
+                self._firmware_keys.index(lighting["firmware"]))
+        self.color_button.set_rgba(hex_to_rgba(lighting["color"]))
+        self.hex_label.set_text("#" + lighting["color"])
+        self.brightness_scale.set_value(lighting["brightness"])
+        self.speed_scale.set_value(lighting["speed"])
+        self.smooth_row.set_active(lighting["smooth"])
+        self._update_swatch_selection(lighting["color"])
+
+        if lighting["sequence"] != self._displayed_sequence:
+            self._displayed_sequence = copy.deepcopy(lighting["sequence"])
+            self._rebuild_steps()
+        else:
+            # Still make sure the local state is current while editing.
+            pass
+        self._updating = False
+        self._refresh_lighting_sensitivity()
+
+    def _refresh_lighting_sensitivity(self):
+        lighting = self._lighting()
+        effect = lighting["effect"]
+        color_enabled = effect in ("static", "breathing", "firmware")
+        brightness_enabled = effect != "off"
+        speed_enabled = effect in ("breathing", "rainbow", "random")
+        self.color_row.set_visible(True)
+        self.palette_box.set_visible(True)
+        self.color_row.set_sensitive(color_enabled)
+        self.color_button.set_sensitive(color_enabled)
+        for button in self.swatch_buttons.values():
+            button.set_sensitive(color_enabled)
+        self.brightness_row.set_sensitive(brightness_enabled)
+        self.brightness_scale.set_sensitive(brightness_enabled)
+        self.speed_row.set_sensitive(speed_enabled)
+        self.speed_scale.set_sensitive(speed_enabled)
+        self.firmware_row.set_visible(effect == "firmware")
+        self.seq_group.set_visible(effect == "sequence")
+        self.smooth_row.set_sensitive(effect == "sequence")
+        notes = {
+            "static": None,
+            "breathing": None,
+            "rainbow": "Rainbow generates its own colours.",
+            "random": "Random colours are generated automatically.",
+            "temperature": "Colour follows the warmest fan sensor.",
+            "sequence": "Colours are set for each step below.",
+            "firmware": "Colour support depends on the keyboard firmware.",
+            "off": "The keyboard backlight is turned off.",
+        }
+        self.color_row.set_subtitle(notes.get(effect) or "")
+        speed_notes = {
+            "static": "Speed is not used by this effect.",
+            "sequence": "Speed is set by each step's duration.",
+            "temperature": "The colour follows the sensors automatically.",
+            "firmware": "Speed is controlled by the keyboard firmware.",
+            "off": "Speed is not used while the light is off.",
+        }
+        self.speed_row.set_subtitle(speed_notes.get(effect) or "")
+        self.brightness_row.set_subtitle(
+            "Turned off" if effect == "off" else "")
+        self._update_effect_note()
+
+    def _update_effect_note(self):
+        effect = self._lighting().get("effect", "static")
+        self.effect_row.set_subtitle(EFFECT_NOTES.get(effect, ""))
+
+    def _update_swatch_selection(self, value):
+        for hex_value, button in self.swatch_buttons.items():
+            if hex_value == value:
+                if "cc60-swatch-selected" not in button.get_css_classes():
+                    button.add_css_class("cc60-swatch-selected")
+            elif "cc60-swatch-selected" in button.get_css_classes():
+                button.remove_css_class("cc60-swatch-selected")
+
+    def _on_effect_changed(self, row, _pspec):
+        if self._updating:
+            return
+        index = row.get_selected()
+        if not 0 <= index < len(self._effect_keys):
+            return
+        effect = self._effect_keys[index]
+        lighting = self._lighting()
+        lighting["effect"] = effect
+        if effect == "firmware":
+            if not self._firmware_keys:
+                lighting["effect"] = "static"
+                return
+            if lighting.get("firmware") not in self._firmware_keys:
+                lighting["firmware"] = self._firmware_keys[0]
+                self._updating = True
+                self.firmware_row.set_selected(0)
+                self._updating = False
+        self._refresh_lighting_sensitivity()
+        self._queue_lighting()
+
+    def _on_firmware_changed(self, row, _pspec):
+        if self._updating:
+            return
+        index = row.get_selected()
+        if not 0 <= index < len(self._firmware_keys):
+            return
+        self._lighting()["firmware"] = self._firmware_keys[index]
+        self._queue_lighting()
+
+    def _on_color_button_changed(self, button, _pspec):
+        if self._updating:
+            return
+        value = rgba_to_hex(button.get_rgba())
+        self.hex_label.set_text("#" + value)
+        self._update_swatch_selection(value)
+        if self._lighting().get("color") == value:
+            return
+        self._lighting()["color"] = value
+        self._queue_lighting()
+
+    def _on_swatch_clicked(self, _button, value):
+        if self._updating:
+            return
+        self._lighting()["color"] = value
+        self._updating = True
+        self.color_button.set_rgba(hex_to_rgba(value))
+        self.hex_label.set_text("#" + value)
+        self._update_swatch_selection(value)
+        self._updating = False
+        self._queue_lighting()
+
+    def _on_brightness_changed(self, scale):
+        if self._updating:
+            return
+        value = int(round(scale.get_value()))
+        if self._lighting().get("brightness") == value:
+            return
+        self._lighting()["brightness"] = value
+        self._queue_lighting()
+
+    def _on_speed_changed(self, scale):
+        if self._updating:
+            return
+        value = int(round(scale.get_value()))
+        if self._lighting().get("speed") == value:
+            return
+        self._lighting()["speed"] = value
+        self._queue_lighting()
+
+    def _on_smooth_changed(self, row, _pspec):
+        if self._updating:
+            return
+        self._lighting()["smooth"] = bool(row.get_active())
+        self._queue_lighting()
+
+    # -- sequence editor -----------------------------------------------------
+
+    def _rebuild_steps(self):
+        for row in self._step_rows:
+            self.seq_group.remove(row)
+        self._step_rows = []
+        steps = self._lighting().get("sequence") or []
+        for index, (color_value, duration) in enumerate(steps):
+            row = Adw.ActionRow(title=f"Step {index + 1}")
+            suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                             spacing=4, valign=Gtk.Align.CENTER)
+            color_button = make_color_button(
+                hex_to_rgba(color_value), self._on_step_color_changed,
+                f"Colour for step {index + 1}")
+            color_button._cc60_index = index
+            suffix.append(color_button)
+
+            spin = Gtk.SpinButton.new_with_range(200, 10000, 50)
+            spin.set_width_chars(5)
+            spin.set_numeric(True)
+            spin.set_valign(Gtk.Align.CENTER)
+            spin.set_tooltip_text(f"Duration for step {index + 1} in milliseconds")
+            spin.update_property(
+                [Gtk.AccessibleProperty.LABEL],
+                [f"Step {index + 1} duration in milliseconds"])
+            spin.set_value(duration)
+            spin.connect("value-changed", self._on_step_duration_changed, index)
+            suffix.append(spin)
+            suffix.append(Gtk.Label(label="ms", css_classes=["dim-label"],
+                                    valign=Gtk.Align.CENTER))
+
+            up = Gtk.Button(icon_name="go-up-symbolic", valign=Gtk.Align.CENTER,
+                            tooltip_text=f"Move step {index + 1} up",
+                            css_classes=["flat"])
+            up.set_sensitive(index > 0)
+            up.connect("clicked", lambda _b, i=index: self._move_step(i, -1))
+            suffix.append(up)
+            down = Gtk.Button(icon_name="go-down-symbolic",
+                              valign=Gtk.Align.CENTER,
+                              tooltip_text=f"Move step {index + 1} down",
+                              css_classes=["flat"])
+            down.set_sensitive(index < len(steps) - 1)
+            down.connect("clicked", lambda _b, i=index: self._move_step(i, 1))
+            suffix.append(down)
+            remove = Gtk.Button(icon_name="user-trash-symbolic",
+                                valign=Gtk.Align.CENTER,
+                                tooltip_text=f"Remove step {index + 1}",
+                                css_classes=["flat"])
+            remove.set_sensitive(len(steps) > 1)
+            remove.connect("clicked", lambda _b, i=index: self._remove_step(i))
+            suffix.append(remove)
+            row.add_suffix(suffix)
+            self.seq_group.add(row)
+            self._step_rows.append(row)
+        self._displayed_sequence = copy.deepcopy(steps)
+        self._update_add_step_sensitivity()
+
+    def _update_add_step_sensitivity(self):
+        suffix = self.seq_group.get_header_suffix()
+        if suffix is not None:
+            suffix.set_sensitive(
+                len(self._lighting().get("sequence") or []) < 16)
+
+    def _on_step_color_changed(self, button, _pspec):
+        if self._updating:
+            return
+        index = getattr(button, "_cc60_index", -1)
+        steps = self._lighting().get("sequence") or []
+        if not 0 <= index < len(steps):
+            return
+        value = rgba_to_hex(button.get_rgba())
+        if steps[index][0] == value:
+            return
+        steps[index][0] = value
+        self._displayed_sequence = copy.deepcopy(steps)
+        self._queue_lighting()
+
+    def _on_step_duration_changed(self, spin, index):
+        if self._updating:
+            return
+        steps = self._lighting().get("sequence") or []
+        if not 0 <= index < len(steps):
+            return
+        value = int(round(spin.get_value()))
+        if steps[index][1] == value:
+            return
+        steps[index][1] = value
+        self._displayed_sequence = copy.deepcopy(steps)
+        self._queue_lighting()
+
+    def _on_add_step(self, *_args):
+        steps = self._lighting().setdefault("sequence", [])
+        if len(steps) >= 16:
+            return
+        last_color = steps[-1][0] if steps else "ffffff"
+        steps.append([last_color, 600])
+        self._rebuild_steps()
+        self._queue_lighting()
+
+    def _remove_step(self, index):
+        steps = self._lighting().get("sequence") or []
+        if len(steps) <= 1 or not 0 <= index < len(steps):
+            return
+        del steps[index]
+        self._rebuild_steps()
+        self._queue_lighting()
+
+    def _move_step(self, index, delta):
+        steps = self._lighting().get("sequence") or []
+        target = index + delta
+        if not (0 <= index < len(steps) and 0 <= target < len(steps)):
+            return
+        steps[index], steps[target] = steps[target], steps[index]
+        self._rebuild_steps()
+        self._queue_lighting()
+
+    # -- lighting RPC --------------------------------------------------------
+
+    def _queue_lighting(self):
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+        self._edit_seq += 1
+        self._debounce_id = GLib.timeout_add(220, self._debounce_fired)
+
+    def _debounce_fired(self):
+        self._debounce_id = 0
+        if self._closing:
+            return False
+        self._dispatch_lighting(self._edit_seq)
+        return False
+
+    def _dispatch_lighting(self, seq):
+        if not self.connected:
+            return
+        lighting = copy.deepcopy(self._lighting())
+        self._pending_lighting += 1
+
+        def callback(result, error):
+            self._pending_lighting = max(0, self._pending_lighting - 1)
+            newer_pending = bool(
+                self._debounce_id or seq < self._edit_seq
+                or self._pending_lighting > 0)
+            if error is not None:
+                if seq == self._edit_seq and not newer_pending:
+                    self._toast("Lighting: " + str(error))
+                    self.state["lighting"] = copy.deepcopy(
+                        self._confirmed_lighting)
+                    self._displayed_lighting = None
+                    self._display_lighting(self._confirmed_lighting)
+                    self._update_action_sensitivity()
+                return
+            local_lighting = (copy.deepcopy(self._lighting())
+                              if newer_pending and self.state is not None
+                              else None)
+            self._applied_seq = max(self._applied_seq, seq)
+            self._confirmed_lighting = copy.deepcopy(result["lighting"])
+            self.state = result
+            if local_lighting is not None:
+                self.state["lighting"] = local_lighting
+            self._update_dynamic()
+            if not newer_pending:
+                self.state["lighting"] = copy.deepcopy(result["lighting"])
+                if self._displayed_lighting != result["lighting"]:
+                    self._display_lighting(result["lighting"])
+                self._update_effect_note()
+            self._update_action_sensitivity()
+            self._update_banner()
+
+        self._run_async(self._lighting_executor, "set_lighting",
+                        {"lighting": lighting}, callback)
+
+    # -- presets -------------------------------------------------------------
+
+    def _rebuild_preset_model(self, select_name=None):
+        was = self._updating
+        self._updating = True
+        names = [preset["name"] for preset in self._presets]
+        labels = names or ["No saved presets"]
+        self.preset_row.set_model(Gtk.StringList.new(labels))
+        self.preset_row.set_sensitive(bool(self._presets))
+        if select_name in names:
+            self._preset_index = names.index(select_name)
+        elif self._preset_index >= len(self._presets):
+            self._preset_index = -1
+        if self._preset_index >= 0:
+            self.preset_row.set_selected(self._preset_index)
+        elif names:
+            self.preset_row.set_selected(0)
+            self._preset_index = 0
+        else:
+            self.preset_row.set_selected(0)
+        self.apply_preset_button.set_sensitive(self._preset_index >= 0)
+        self.delete_preset_button.set_sensitive(self._preset_index >= 0)
+        self._updating = was
+
+    def _on_preset_selected(self, row, _pspec):
+        if self._updating:
+            return
+        index = row.get_selected()
+        self._preset_index = index if 0 <= index < len(self._presets) else -1
+        self.apply_preset_button.set_sensitive(self._preset_index >= 0)
+        self.delete_preset_button.set_sensitive(self._preset_index >= 0)
+
+    def _on_save_preset(self, *_args):
+        name = self.save_entry.get_text().strip()
+        if not name:
+            self._toast("Enter a name for the preset")
+            return
+        if len(name) > 40:
+            self._toast("Preset names can be at most 40 characters")
+            return
+        try:
+            lighting = normalize_lighting(self._lighting())
+        except ValueError as exc:
+            self._toast("Could not save preset: " + str(exc))
+            return
+        existing = next((p for p in self._presets if p["name"] == name), None)
+        if existing is not None:
+            self._confirm(
+                "Replace preset?",
+                f"A preset named “{name}” already exists.",
+                "Replace", lambda: self._store_preset(name, lighting))
+        else:
+            self._store_preset(name, lighting)
+
+    def _store_preset(self, name, lighting):
+        existing = next((p for p in self._presets if p["name"] == name), None)
+        if existing is not None:
+            existing["lighting"] = copy.deepcopy(lighting)
+        else:
+            if len(self._presets) >= 50:
+                self._toast("You can save at most 50 presets")
+                return
+            self._presets.append({"name": name,
+                                  "lighting": copy.deepcopy(lighting)})
+        try:
+            save_presets(self._presets)
+        except OSError as exc:
+            self._toast(f"Could not save presets: {exc}")
+            return
+        self.save_entry.set_text("")
+        self._preset_index = next(
+            i for i, p in enumerate(self._presets) if p["name"] == name)
+        self._rebuild_preset_model(select_name=name)
+        self._toast(f"Saved preset “{name}”")
+
+    def _apply_selected_preset(self):
+        if not 0 <= self._preset_index < len(self._presets):
+            return
+        preset = self._presets[self._preset_index]
+        try:
+            lighting = normalize_lighting(preset["lighting"])
+        except ValueError as exc:
+            self._toast("Preset is invalid: " + str(exc))
+            return
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = 0
+        self._edit_seq += 1
+        self.state["lighting"] = copy.deepcopy(lighting)
+        self._displayed_sequence = None
+        self._displayed_lighting = None
+        self._display_lighting(lighting)
+        self._dispatch_lighting(self._edit_seq)
+        self._toast(f"Applying “{preset['name']}”")
+
+    def _delete_selected_preset(self):
+        if not 0 <= self._preset_index < len(self._presets):
+            return
+        preset = self._presets[self._preset_index]
+        self._confirm(
+            "Delete preset?",
+            f"“{preset['name']}” will be removed from your saved presets.",
+            "Delete", lambda: self._delete_preset(preset["name"]),
+            destructive=True)
+
+    def _delete_preset(self, name):
+        self._presets = [p for p in self._presets if p["name"] != name]
+        try:
+            save_presets(self._presets)
+        except OSError as exc:
+            self._toast(f"Could not save presets: {exc}")
+            return
+        self._preset_index = -1
+        self._rebuild_preset_model()
+        self._toast(f"Deleted preset “{name}”")
+
+    # -- profile / fan controls ---------------------------------------------
+
+    def _display_profile(self, profile):
+        self._updating = True
+        for index, button in enumerate(self.profile_buttons):
+            button.set_active(profile == index)
+        self._updating = False
+        self._update_sensitivity()
+
+    def _display_fan_mode(self, mode, special=False):
+        self._updating = True
+        max_ok = bool(self.state and self.state.get(
+            "capabilities", {}).get("fan_max"))
+        if not max_ok:
+            mode = "auto"
+        for key, button in self.fan_buttons.items():
+            button.set_active(key == mode)
+        self._updating = False
+        self._update_sensitivity()
+
+    def _on_profile_toggled(self, button, index):
+        if self._updating or self._other_busy or not self.connected:
+            return
+        if not button.get_active():
+            return
+        if self.state and self.state.get("profile") == index:
+            return
+        self._start_other_action(
+            "set_profile", {"profile": index},
+            lambda result, error: self._other_action_done(
+                result, error, "Could not change performance profile"))
+
+    def _on_fan_toggled(self, button, mode):
+        if self._updating or self._other_busy or not self.connected:
+            return
+        if not button.get_active():
+            return
+        if self.state and self.state.get("fan_mode", "auto") == mode:
+            return
+        if mode == "max" and not self.state.get(
+                "capabilities", {}).get("fan_max"):
+            self._display_fan_mode(self.state.get("fan_mode", "auto"))
+            return
+        self._start_other_action(
+            "set_fan_mode", {"mode": mode},
+            lambda result, error: self._other_action_done(
+                result, error, "Could not change fan mode"))
+
+    def _start_other_action(self, method, args, callback):
+        self._other_busy = True
+        self._update_action_sensitivity()
+
+        def done(result, error):
+            self._other_busy = False
+            callback(result, error)
+        self._run_async(self._mutation_executor, method, args, done)
+
+    def _other_action_done(self, result, error, failure_title):
+        if error is not None:
+            self._toast(f"{failure_title}: {error}")
+            if self.state:
+                self._display_profile(self.state.get("profile"))
+                self._display_fan_mode(self.state.get("fan_mode", "auto"))
+            self._update_action_sensitivity()
+            return
+        self._apply_state(result, source="action")
+
+    # -- GPU controls --------------------------------------------------------
+
+    def _display_gpu(self, gpu):
+        available = bool(gpu.get("available"))
+        current = gpu.get("current")
+        pending = gpu.get("pending")
+        error = gpu.get("error")
+        self._updating = True
+        if current in GPU_LABELS and current != "reset":
+            self.gpu_current_value.set_text(GPU_LABELS[current])
+        elif current:
+            self.gpu_current_value.set_text(str(current).capitalize())
+        else:
+            self.gpu_current_value.set_text("Unavailable")
+        if not available:
+            self.gpu_current_row.set_subtitle(
+                error or "Install envycontrol to manage graphics modes.")
+        elif pending:
+            self.gpu_current_row.set_subtitle(
+                "Takes effect after a restart.")
+        elif error:
+            self.gpu_current_row.set_subtitle(error)
+        else:
+            self.gpu_current_row.set_subtitle(
+                "Reported by envycontrol. A restart is required after switching.")
+        if pending:
+            if pending == "reset":
+                title = "Restart required to restore the default graphics setup."
+            else:
+                title = (f"Restart required to switch to "
+                         f"{GPU_LABELS.get(pending, pending)}.")
+            self.gpu_banner.set_title(title)
+            self.gpu_banner.set_revealed(True)
+        else:
+            self.gpu_banner.set_revealed(False)
+        self._updating = False
+        self._update_sensitivity()
+
+    def _on_gpu_clicked(self, _button, mode):
+        if self._updating or self._gpu_busy or not self.connected:
+            return
+        if mode == "reset":
+            heading = "Undo envycontrol changes?"
+            body = ("This restores the distribution's default graphics setup. "
+                    "A restart is required for the change to take effect.")
+            action = "Reset"
+        else:
+            heading = f"Switch graphics to {GPU_LABELS[mode]}?"
+            body = ("This changes the system graphics mode. "
+                    "Save your work and restart afterwards for the change "
+                    "to take effect.")
+            action = "Switch"
+        self._confirm(heading, body, action,
+                      lambda m=mode: self._start_gpu_action(m))
+
+    def _start_gpu_action(self, mode):
+        if self._gpu_busy:
+            return
+        self._gpu_busy = True
+        self._update_action_sensitivity()
+
+        def done(result, error):
+            self._gpu_busy = False
+            if error is not None:
+                self._toast(f"Graphics: {error}")
+                if self.state:
+                    self._display_gpu(self.state.get("gpu", {}))
+                self._update_action_sensitivity()
+                return
+            self._apply_state(result, source="action")
+            self._toast("Graphics mode saved. Restart the laptop to apply it.")
+        self._run_async(self._gpu_executor, "set_gpu", {"mode": mode},
+                        done, timeout=330.0)
+
+    # -- shared sensitivity and dialogs -------------------------------------
+
+    def _update_sensitivity(self):
+        self._update_action_sensitivity()
+
+    def _update_action_sensitivity(self):
+        if not hasattr(self, "profile_box"):
+            return
+        state = self.state or {}
+        connected = self.connected
+        other = self._other_busy or not connected
+        for button in self.profile_buttons:
+            button.set_sensitive(not other)
+        max_ok = bool(state.get("capabilities", {}).get("fan_max"))
+        self.fan_buttons["auto"].set_sensitive(
+            not other and bool(state.get("capabilities", {}).get("fan_max")))
+        self.fan_buttons["max"].set_sensitive(not other and max_ok)
+        gpu = state.get("gpu", {})
+        available = bool(gpu.get("available"))
+        pending = gpu.get("pending")
+        current = gpu.get("current")
+        for mode in GPU_MODES:
+            pair = self.gpu_mode_buttons.get(mode)
+            if not pair:
+                continue
+            _row, button = pair
+            if mode == "reset":
+                label = "Pending" if pending == "reset" else "Reset"
+                sensitive = (available and connected and not self._gpu_busy
+                             and pending != "reset")
+            else:
+                if pending == mode:
+                    label = "Pending"
+                    sensitive = False
+                elif current == mode:
+                    label = "Current"
+                    sensitive = False
+                else:
+                    label = "Switch"
+                    sensitive = available and connected and not self._gpu_busy
+            button.set_label(label)
+            button.set_sensitive(sensitive)
+
+    def _confirm(self, heading, body, action_label, callback,
+                 destructive=False):
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("confirm", action_label)
+        if destructive:
+            dialog.set_response_appearance(
+                "confirm", Adw.ResponseAppearance.DESTRUCTIVE)
+        else:
+            dialog.set_response_appearance(
+                "confirm", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def on_response(_dialog, response):
+            if response == "confirm":
+                callback()
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _toast(self, message, timeout=4):
+        text = str(message).strip() or "Something went wrong"
+        if len(text) > 240:
+            text = text[:237] + "…"
+        toast = Adw.Toast.new(text)
+        toast.set_timeout(timeout)
+        self.toasts.add_toast(toast)
+
+    def _show_about(self):
+        about = Adw.AboutDialog(
+            application_name="CC60 Control Center",
+            application_icon=APP_ID,
+            developer_name="CC60 for Linux",
+            version=VERSION,
+            comments="Keyboard lighting, fan modes, performance profiles and "
+                     "graphics switching for the Acer Aspire A715-79G "
+                     "(Clevo CLV0001).",
+            license_type=Gtk.License.GPL_3_0,
+        )
+        about.present(self)
+
+    def _show_diagnostics(self):
+        state = self.state or {}
+        driver = state.get("driver", {})
+        caps = state.get("capabilities", {})
+        gpu = state.get("gpu", {})
+        window = Adw.Window(
+            transient_for=self, modal=False, title="Diagnostics",
+            default_width=620, default_height=600)
+
+        header = Adw.HeaderBar()
+        header.set_title_widget(Adw.WindowTitle(title="Diagnostics"))
+        close_button = Gtk.Button(label="Close")
+        close_button.connect("clicked", lambda *_: window.close())
+        header.pack_end(close_button)
+
+        page = Adw.PreferencesPage()
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(page)
+        window.set_content(toolbar)
+
+        status = Adw.PreferencesGroup(title="Service")
+        page.add(status)
+        status.add(self._diag_row(
+            "Connection", "Connected" if self.connected else
+            (self._connect_error or "Not connected")))
+        status.add(self._diag_row("Service version",
+                                  state.get("service_version", "unknown")))
+        status.add(self._diag_row("Socket", SOCKET))
+        status.add(self._diag_row("Presets file", PRESETS_PATH))
+
+        hardware = Adw.PreferencesGroup(title="Hardware")
+        page.add(hardware)
+        hardware.add(self._diag_row(
+            "cc60 driver",
+            "Available" if driver.get("available") else "Not available"))
+        hardware.add(self._diag_row(
+            "Driver version", driver.get("version") or "unknown"))
+        hardware.add(self._diag_row(
+            "Firmware effects", ", ".join(
+                FIRMWARE_LABELS.get(x, x)
+                for x in caps.get("firmware_effects", [])) or "None enabled",
+            "Add confirmed modes to firmware_effects in "
+            "/etc/cc60/cc60d.json."))
+        hardware.add(self._diag_row(
+            "Maximum fan mode",
+            "Available" if caps.get("fan_max") else "Not available",
+            "Fan speeds are returned to automatic when cc60d stops."))
+        hardware.add(self._diag_row(
+            "Fan sensor error", state.get("fans_error") or "None"))
+
+        graphics = Adw.PreferencesGroup(title="Graphics")
+        page.add(graphics)
+        graphics.add(self._diag_row(
+            "envycontrol", "Found" if gpu.get("available") else "Not found"))
+        graphics.add(self._diag_row(
+            "Current mode", gpu.get("current") or "unknown"))
+        graphics.add(self._diag_row(
+            "Pending mode", gpu.get("pending") or "none"))
+        graphics.add(self._diag_row(
+            "Graphics error", gpu.get("error") or "None"))
+
+        issues = Adw.PreferencesGroup(title="Last reported problems")
+        page.add(issues)
+        issues.add(self._diag_row(
+            "Startup restore", state.get("startup_error") or "No error"))
+        issues.add(self._diag_row(
+            "Lighting", state.get("lighting_error") or "No error"))
+        window.present()
+
+    @staticmethod
+    def _diag_row(title, value, subtitle=None):
+        row = Adw.ActionRow(title=title)
+        row.set_subtitle(subtitle or "")
+        label = Gtk.Label(label=str(value), xalign=1.0, wrap=True,
+                          max_width_chars=44,
+                          css_classes=["cc60-diagnostics-value", "dim-label"],
+                          valign=Gtk.Align.CENTER)
+        label.set_selectable(True)
+        row.add_suffix(label)
+        return row
+
+    # -- shutdown ------------------------------------------------------------
+
+    def _on_close(self, *_args):
+        self._closing = True
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = 0
+        for executor in (self._lighting_executor, self._mutation_executor,
+                         self._gpu_executor):
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=False)
+        return False
+
+
+def action_row_button(label, icon_name, callback, tooltip=None):
+    button = Gtk.Button(label=label, css_classes=["flat"])
+    if icon_name:
+        button.set_icon_name(icon_name)
+    if tooltip:
+        button.set_tooltip_text(tooltip)
+    button.connect("clicked", callback)
+    return button
+
+
+# ---------------------------------------------------------------------------
+# Application
+
+class ControlCenterApplication(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self.window = None
+
+    def do_activate(self):
+        if self.window is None:
+            self.window = ControlCenterWindow(self)
+            self.window.present()
+        else:
+            self.window.present()
+
+
+def main():
+    app = ControlCenterApplication()
+    return app.run([os.path.basename(__file__)])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=CC60 Control Center
+GenericName=Hardware Control Center
+Comment=Control keyboard lighting, fans and graphics modes
+Exec=/usr/local/bin/cc60-gui
+TryExec=/usr/local/bin/cc60-gui
+Icon=io.github.cc60.ControlCenter
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=cc60;clevo;keyboard;lighting;rgb;fan;profile;gpu;envycontrol;
+StartupNotify=true
+StartupWMClass=cc60-gui

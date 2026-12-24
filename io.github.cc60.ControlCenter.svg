@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#131a2c"/>
+      <stop offset="1" stop-color="#070b14"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4f6b96"/>
+      <stop offset="1" stop-color="#1d2a42"/>
+    </linearGradient>
+    <linearGradient id="deck" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#24324b"/>
+      <stop offset="1" stop-color="#141d2f"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="0.35" stop-color="#38bdf8"/>
+      <stop offset="0.65" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#f472b6"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.42" r="0.5">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="27" fill="url(#bg)"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="26.25" fill="none" stroke="#2a3a57" stroke-width="1.5"/>
+  <ellipse cx="64" cy="57" rx="46" ry="34" fill="url(#glow)"/>
+  <rect x="20" y="45" width="88" height="46" rx="10" fill="url(#rim)"/>
+  <rect x="23" y="48" width="82" height="40" rx="8" fill="url(#deck)"/>
+  <g fill="url(#wave)">
+    <rect x="30" y="54" width="12" height="7" rx="2.2"/>
+    <rect x="45" y="54" width="12" height="7" rx="2.2"/>
+    <rect x="60" y="54" width="12" height="7" rx="2.2"/>
+    <rect x="75" y="54" width="12" height="7" rx="2.2"/>
+    <rect x="90" y="54" width="9" height="7" rx="2.2"/>
+  </g>
+  <g fill="#dbeafe" fill-opacity="0.86">
+    <rect x="30" y="64" width="9" height="7" rx="2"/>
+    <rect x="42" y="64" width="9" height="7" rx="2"/>
+    <rect x="54" y="64" width="9" height="7" rx="2"/>
+    <rect x="66" y="64" width="9" height="7" rx="2"/>
+    <rect x="78" y="64" width="9" height="7" rx="2"/>
+    <rect x="90" y="64" width="9" height="7" rx="2"/>
+  </g>
+  <rect x="30" y="75" width="16" height="7" rx="2" fill="#f472b6" fill-opacity="0.9"/>
+  <rect x="50" y="75" width="28" height="7" rx="2.2" fill="url(#wave)"/>
+  <rect x="82" y="75" width="17" height="7" rx="2" fill="#22d3ee" fill-opacity="0.9"/>
+  <g fill="#7dd3fc">
+    <circle cx="19" cy="34" r="2" fill-opacity="0.85"/>
+    <circle cx="109" cy="34" r="2" fill-opacity="0.85"/>
+    <circle cx="64" cy="25" r="2.4" fill-opacity="0.95"/>
+  </g>
+  <g stroke="#38bdf8" stroke-width="3" stroke-linecap="round" stroke-opacity="0.7">
+    <path d="M35 32 L38 26"/>
+    <path d="M93 32 L90 26"/>
+    <path d="M64 18 L64 13"/>
+  </g>
+</svg>
