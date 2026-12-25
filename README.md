@@ -9,7 +9,7 @@ NP50RNA).
 | Platform | Status | Scope | Documentation |
 | --- | --- | --- | --- |
 | Linux | Available | Keyboard lighting, fans, performance profiles and graphics modes | [`linux/README.md`](linux/README.md) |
-| Windows | In development on `feature/windows-lighting` | Keyboard lighting only | See [`docs/protocol.md`](docs/protocol.md) and `windows/README.md` on that branch |
+| Windows | In development on `feature/windows-lighting` | Keyboard lighting only | [`windows/README.md`](windows/README.md) |
 
 ## Repository layout
 
@@ -34,10 +34,12 @@ the CLI, uninstall instructions and troubleshooting.
 ## Windows status
 
 The Windows version is being developed separately on the
-`feature/windows-lighting` branch. It uses the vendor-installed
-`InsydeDCHU.dll` in user mode, needs no custom kernel driver, and is scoped
-to keyboard lighting first. The vendor DLL and the Acer Control Center
-installer are not included in this repository.
+`feature/windows-lighting` branch as a .NET 8 WPF app. It uses the
+vendor-installed `InsydeDCHU.dll` in user mode, needs no custom kernel driver,
+and is scoped to keyboard lighting only. The vendor DLL and the Acer Control
+Center installer are not included in this repository. See
+[`windows/README.md`](windows/README.md) for build, install and data-path
+details.
 
 ## License
 

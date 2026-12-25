@@ -1,0 +1,52 @@
+name: Windows
+
+on:
+  push:
+    branches:
+      - main
+      - feature/windows-lighting
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Test
+        run: dotnet test windows/CC60.Windows.sln -c Release --verbosity minimal
+
+      - name: Publish self-contained x64 app
+        run: >
+          dotnet publish windows/src/CC60.App/CC60.App.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:DebugType=None
+          -o windows/dist/CC60
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CC60-win-x64
+          path: windows/dist/CC60
+          if-no-files-found: error
