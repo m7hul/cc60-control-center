@@ -5,6 +5,8 @@ on:
     branches:
       - main
       - feature/windows-lighting
+    tags:
+      - "windows-v*"
     paths:
       - "windows/**"
       - ".github/workflows/windows.yml"
@@ -50,3 +52,32 @@ jobs:
           name: CC60-win-x64
           path: windows/dist/CC60
           if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/windows-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the built app
+        uses: actions/download-artifact@v4
+        with:
+          name: CC60-win-x64
+          path: dist
+
+      - name: Create GitHub release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum CC60.exe > CC60.exe.sha256
+          # Create the release unless it was already made on the website.
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --prerelease \
+              --title "CC60 for Windows ${GITHUB_REF_NAME#windows-v}" \
+              --notes "Keyboard lighting only. Needs Acer Control Center. Not yet verified on real hardware."
+          gh release upload "$GITHUB_REF_NAME" CC60.exe CC60.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber
